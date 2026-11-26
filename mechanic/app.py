@@ -8,6 +8,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -19,6 +20,8 @@ from starlette.concurrency import run_in_threadpool
 
 from .dialogue import context_passages, describe, foreign_engine, plan_turn, question_kind, requires_table_check
 from .manuals import Manuals
+from .languages import localized_reply, russian_question
+from .compatibility import incompatibility
 from .plate import MAX_UPLOAD, read_plate
 from .workflow import Workflow
 
@@ -62,12 +65,20 @@ class Turn(BaseModel):
     generation: int
 
 
-class Question(Turn):
+class LocalizedTurn(Turn):
+    language: Literal["ru", "uz", "hi"] = "ru"
+
+
+class Question(LocalizedTurn):
     question: str = Field(min_length=1, max_length=500)
 
 
 class Confirmation(Turn):
     draft_id: str = Field(min_length=1, max_length=140)
+
+
+class Inspection(Turn):
+    damaged_insulator: bool = False
 
 
 class Room:
@@ -108,7 +119,7 @@ async def browser_boundary(request: Request, call_next):
         content_type = request.headers.get("content-type","").split(";",1)[0].lower()
         if request.url.path == "/api/plate-read" and content_type not in {"image/png","image/jpeg"}:
             return JSONResponse({"detail":"Выберите фотографию JPEG или PNG."}, status_code=415)
-        if request.url.path != "/api/plate-read" and content_type != "application/json":
+        if request.url.path not in {"/api/plate-read", "/api/transcribe"} and content_type != "application/json":
             return JSONResponse({"detail":"Ожидаются данные JSON."}, status_code=415)
     response = await call_next(request)
     if request.url.path.startswith("/api/"):
@@ -199,6 +210,22 @@ def select(body: Pair, request: Request, response: Response):
         return {"generation":generation}
 
 
+@app.post("/api/transcribe")
+async def transcribe(request: Request, response: Response, language: Literal["ru"]):
+    from .speech import ALLOWED_MIME_TYPES, MAX_AUDIO_BYTES, transcribe_audio
+
+    room(request, response)
+    mime = request.headers.get("content-type", "").split(";")[0].lower()
+    if mime not in ALLOWED_MIME_TYPES:
+        raise HTTPException(415, "Формат аудио не поддерживается.")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "Запись слишком большая. Продиктуйте короткий вопрос.")
+        data.extend(chunk)
+    return {"text": await run_in_threadpool(transcribe_audio, bytes(data), language, mime)}
+
+
 def diagnose(current, generation):
     with current.lock:
         current.check(generation)
@@ -207,30 +234,46 @@ def diagnose(current, generation):
         result = current.flow.diagnose(generation)
         engine = current.vehicle["engine_model"]
         evidence = []
-        if result["status"] == "anomaly" and result["signal_quality"]!="bad":
+        mismatch = incompatibility(engine, result) if result["signal_quality"] != "bad" else None
+        if result["status"] == "anomaly" and result["signal_quality"]!="bad" and not mismatch:
             evidence = library().diagnostic_evidence(engine,result)
         current.diagnostic = result
         current.evidence = evidence
+        summary = describe(result,evidence)
+        if mismatch:
+            summary.update(title="Класс ML требует проверки", hypothesis="", risk=mismatch,
+                           next_step="Сверьте модель двигателя и передайте расхождение специалисту диагностики.",
+                           quality_note="", can_draft=False)
+            if engine=="ЯМЗ-236М2" and "шестерни" in mismatch:
+                summary["context_sources"] = [{"manual":"236.01.01 РК (2014, 287 стр.)","pdf_page":p} for p in (12,245)]
         return {"diagnostic":{k:v for k,v in result.items() if k!="description"},
-                "summary":describe(result,evidence)}
+                "summary":summary}
 
 
 @app.post("/api/diagnose")
-def diagnosis(body: Turn, request: Request, response: Response):
-    return diagnose(room(request,response),body.generation)
+def diagnosis(body: LocalizedTurn, request: Request, response: Response):
+    result = diagnose(room(request,response),body.generation)
+    return localized_reply({"kind":"diagnosis", **result}, body.language, RUNTIME)
 
 
-def draft(current,generation):
+def draft(current,generation, damaged_insulator=False):
     with current.lock:
         current.check(generation)
         if not current.diagnostic or not describe(current.diagnostic,current.evidence)["can_draft"]:
             raise ValueError("Для заявки требуется пригодная проверка с подтвержденной операцией.")
-        return current.flow.draft(generation,current.diagnostic,current.evidence)
+        candidate = library().ignition_parts(current.vehicle["engine_model"], current.diagnostic)
+        if damaged_insulator and not candidate:
+            raise ValueError("Руководство не подтверждает эту замену для выбранной проверки.")
+        evidence = current.evidence + candidate if damaged_insulator else current.evidence
+        result = current.flow.draft(generation, current.diagnostic, evidence)
+        if candidate and result.get("state") != "sent":
+            result["inspection_option"] = {"confirmed": damaged_insulator, "evidence": candidate}
+        return result
 
 
 @app.post("/api/draft")
-def preview(body: Turn, request: Request, response: Response):
-    return draft(room(request,response),body.generation)
+def preview(body: Inspection, request: Request, response: Response):
+    return draft(room(request,response),body.generation,body.damaged_insulator)
 
 
 @app.post("/api/confirm")
@@ -241,29 +284,11 @@ def confirm(body: Confirmation, request: Request, response: Response):
         return current.flow.confirm(body.generation,body.draft_id)
 
 
-def history_answer(current):
-    sessions = sorted(current.vehicle["sessions"], key=lambda row:row["checked_at"])
-    index = next(i for i, row in enumerate(sessions) if row["session_id"] == current.session_id)
-    statuses = {"normal":"норма", "anomaly":"отклонение", "check_failed":"повторить запись"}
-    history = []
-    for row in sessions[:index + 1]:
-        score = row.get("anomaly_score")
-        value = f", оценка отклонения {score:.2f}".replace(".", ",") if score is not None else ""
-        history.append(f"{row['checked_at'][:10]} · {row['session_id']} - {statuses[row['status']]}{value}")
-    comparison = "Это первая проверка в истории машины."
-    if index:
-        previous, selected = sessions[index - 1:index + 1]
-        if previous.get("anomaly_score") is not None and selected.get("anomaly_score") is not None:
-            comparison = (f"Предыдущая оценка отклонения - {previous['anomaly_score']:.2f}, "
-                          f"текущая - {selected['anomaly_score']:.2f}.").replace(".", ",").rstrip(",") + "."
-        else:
-            comparison = "Сравнение оценок недоступно: у одной из двух записей нет оценки."
-    sent = current.flow.receipts(current.vehicle["vehicle_id"])
-    receipts = [f"{r['session_id']} - {r.get('ticket_id') or 'результат отправки уточняется'}" for r in sent]
-    parts = [comparison, "Проверки до выбранного замера включительно", *history]
-    if receipts:
-        parts.extend(["Заявки этого рабочего места", *receipts])
-    return {"text":"\n".join(parts), "evidence":[], "mode":"history"}
+def history_answer(current, locale="ru"):
+    from .history import build_history_answer
+
+    return build_history_answer(current.vehicle, current.session_id,
+                                current.flow.receipts(current.vehicle["vehicle_id"]), locale)
 
 
 TRAVEL_ANSWER = {"text":"Данных для разрешения перегона своим ходом недостаточно. Согласуйте решение со специалистом ОТК.", "evidence":[], "mode":"guard"}
@@ -283,11 +308,35 @@ def ask(body: Question, request: Request, response: Response):
     current = room(request,response)
     with current.lock:
         current.check(body.generation)
+    translated = russian_question(body.question, body.language, RUNTIME)
+    russian = body.model_copy(update={"question": translated})
+    reply = answer_question(russian, current)
+    if reply.get("mode") == "history" and body.language != "ru":
+        with current.lock:
+            current.check(body.generation)
+            result = dict(history_answer(current, body.language), original_text=reply["text"])
+    else:
+        result = localized_reply(reply, body.language, RUNTIME)
+    with current.lock:
+        current.check(body.generation)
+    if body.language != "ru":
+        result["russian_question"] = translated
+    return result
+
+
+def answer_question(body, current):
+    with current.lock:
+        current.check(body.generation)
         engine = current.vehicle["engine_model"]
         if foreign_engine(engine, body.question):
             return {"text":f"Сейчас выбрана машина с двигателем {engine}. Для вопроса по другой модификации выберите соответствующую машину.", "evidence":[], "mode":"scope"}
-        if question_kind(body.question) == "travel":
+        explicit = question_kind(body.question)
+        if explicit == "travel":
             return TRAVEL_ANSWER
+        if explicit == "diagnose":
+            return {"kind":"diagnosis", **diagnose(current, body.generation)}
+        if explicit == "history":
+            return history_answer(current)
         diagnostic = current.diagnostic or {}
         context = {"машина":current.vehicle["vehicle_id"], "замер":current.session_id,
                    "статус":diagnostic.get("status"), "признак":diagnostic.get("anomaly_title")}

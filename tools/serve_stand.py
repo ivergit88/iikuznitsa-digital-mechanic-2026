@@ -61,6 +61,8 @@ def serve(config):
                MOCK_ML_URL=local(ml_port), MOCK_TOIR_URL=local(toir_port),
                MODEL_BASE_URL=local(model_port) + "/v1", MODEL_NAME=config["model"],
                OLLAMA_HOST="127.0.0.1:"+model_port, OLLAMA_MODELS=config["ollama_models"])
+    if config.get("speech_model"):
+        env["MECHANIC_SPEECH_MODEL"] = str(Path(config["speech_model"]).resolve())
     children = {}
     tunnel_log = state / "tunnel.log"
     published = None

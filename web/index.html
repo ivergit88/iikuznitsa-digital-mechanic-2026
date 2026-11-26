@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#152d49">
 <title>Цифровой механик | НейроДВС</title><link rel="icon" href="data:,">
-<link rel="stylesheet" href="/assets/style.css"><script src="/assets/app.js" defer></script>
+<link rel="stylesheet" href="/assets/style.css"><script src="/assets/fleet-search.js" defer></script><script src="/assets/chat-input.js" defer></script><script src="/assets/app.js" defer></script>
 </head>
 <body>
 <header class="mast"><div class="wrap top"><div class="brand"><span aria-hidden="true" class="mark">М</span><span>Цифровой механик</span></div><span class="partner">НейроДВС</span></div></header>
@@ -24,7 +24,13 @@
 <h2 id="resultTitle">Заключение</h2><div id="verdict" aria-live="polite" aria-atomic="true"><p class="empty">Выберите проверку и получите результат акустической диагностики.</p></div>
 <div id="draft" tabindex="-1"></div></section>
 <section class="chat"><h2>Диалог с механиком</h2><div id="conversation" role="log" aria-live="polite"></div>
-<form id="askform"><label for="question">Вопрос по руководству</label><textarea id="question" rows="2" maxlength="500" placeholder="Например, как проверить угол опережения впрыска?"></textarea><button id="ask" disabled>Задать вопрос</button></form></section></div>
+<form id="askform">
+<label for="chatLang">Язык диалога / Til / भाषा</label><select id="chatLang"><option value="ru">Русский</option><option value="uz" lang="uz">O'zbekcha</option><option value="hi" lang="hi">हिन्दी</option></select>
+<label id="questionLabel" for="question">Вопрос по руководству</label><textarea id="question" rows="2" maxlength="500" placeholder="Например, как проверить угол опережения впрыска?"></textarea>
+<div class="chat-actions"><button id="ask" disabled>Задать вопрос</button><button type="button" id="dictate" aria-pressed="false" disabled>Продиктовать</button></div>
+<p id="voiceState" class="picker-note" role="status"></p>
+<fieldset id="prompts" aria-label="Примеры вопросов"></fieldset>
+</form></section></div>
 <details class="history"><summary>История машины</summary><div id="history"></div></details>
 </div>
 <section id="fleetview" hidden><h1>Состояние парка</h1><p>Последняя акустическая проверка каждой машины. Решение о выпуске принимает ОТК.</p><div id="fleetstats" class="filter"></div><label class="fleet-search" for="fleetSearch">Найти машину<input id="fleetSearch" type="search" autocomplete="off" placeholder="Номер, модель или двигатель"></label><p id="fleetCount" class="picker-note" aria-live="polite"></p><div id="fleetlist"></div></section>

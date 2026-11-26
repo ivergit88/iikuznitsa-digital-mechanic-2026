@@ -54,3 +54,23 @@ def test_s3_normal_and_source_boundary():
             assert client.post("/api/draft",json={"generation":gen}).status_code == 409
         assert client.post("/api/select",json={"vehicle_id":"P456AT178","session_id":"S-0005"}).status_code == 409
         assert client.get("/api/receipts").json()==[]
+
+
+def test_part_request_requires_eligible_inspection_and_new_confirmation():
+    with httpx.Client(base_url=BASE, timeout=90) as client:
+        client.get("/api/fleet").raise_for_status()
+        gen = choose(client, "C991PH47", "S-0148")
+        turn = {"generation":gen}
+        assert call(client, "diagnose", turn)["summary"]["can_draft"]
+        initial = call(client,"draft",turn)
+        assert initial["payload"]["spare_parts"] == []
+        assert initial["inspection_option"]["evidence"]
+        changed = call(client,"draft",{**turn,"damaged_insulator":True})
+        assert "А11Р" in str(changed["payload"]["spare_parts"])
+        assert {9,65} <= {s["pdf_page"] for s in changed["payload"]["references"]}
+        assert client.post("/api/confirm",json={**turn,"draft_id":initial["draft_id"]}).status_code == 409
+        assert client.get("/api/receipts").json() == []
+        assert call(client,"confirm",{**turn,"draft_id":changed["draft_id"]})["ticket_id"].startswith("TKT-")
+        gen = choose(client,"M333YK47","S-0005")
+        call(client,"diagnose",{"generation":gen})
+        assert client.post("/api/draft",json={"generation":gen,"damaged_insulator":True}).status_code == 409

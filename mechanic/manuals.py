@@ -404,6 +404,10 @@ class Manuals:
             (manifest,),
         )
 
+    def ignition_parts(self, engine, diagnostic):
+        from .parts import confirmed_ignition_part_evidence
+        return confirmed_ignition_part_evidence(engine, diagnostic, self._paths, replacement_justified=True)
+
     def path_for(self, manual: str) -> Path:
         """Return the source PDF path for an exact section 3 manual identifier."""
         if manual not in _MANUAL_BY_ID:
@@ -504,12 +508,14 @@ class Manuals:
             if specification is None:
                 return []
             specification["answer"] = _YAMZ236_ANGLE_TOLERANCE_ANSWER
+            specification["answer_key"] = "angle_tolerance"
             return [specification][:limit]
         if self._is_yamz236_nominal_angle_query(engine, query):
             specification = self._yamz236_visual_angle_specification()
             if specification is None:
                 return []
             specification["answer"] = "Установочный угол опережения впрыска для ЯМЗ-236М2 по таблице - 15° (номинальное значение)."
+            specification["answer_key"] = "angle_nominal"
             return [specification][:limit]
 
         if self._is_zmz5234_intake_order_query(engine, query):
@@ -860,6 +866,7 @@ class Manuals:
             "engines": [engine],
             "source_type": "pdf_text",
             "answer": _YAMZ236_ANGLE_ANSWER,
+            "answer_key": "injection_marks",
         }
 
     @staticmethod
@@ -894,6 +901,7 @@ class Manuals:
             "engines": [engine],
             "source_type": "pdf_text",
             "answer": _ZMZ5234_F12_ANSWER,
+            "answer_key": "spark_gap",
             "operation": _ZMZ5234_F12_PAGES[1][2],
         }
 

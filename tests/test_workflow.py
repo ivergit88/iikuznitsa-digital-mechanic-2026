@@ -227,6 +227,15 @@ def test_sent_payload_reuse_after_reselection_returns_old_receipt_without_post(f
     assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
 
 
+def test_confirmed_inspection_cannot_create_a_second_ticket_for_same_check(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    initial = flow.draft(generation, diagnostic, evidence())
+    receipt = flow.confirm(generation, initial["draft_id"])
+    repeated = flow.draft(generation, diagnostic, evidence(operation="Уточнённая работа"))
+    assert repeated["ticket_id"] == receipt["ticket_id"]
+    assert repeated["state"] == "sent" and repeated["payload"] == initial["payload"]
+
+
 def test_lost_ticket_response_is_durable_uncertain_and_never_retried(flow_env):
     path, db_path, url = flow_env
     flow, generation, diagnostic = anomalous_flow(flow_env)

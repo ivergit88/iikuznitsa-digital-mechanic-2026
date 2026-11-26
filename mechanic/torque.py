@@ -173,6 +173,14 @@ def _page_matches(page_text: str, source: _TorqueSource) -> bool:
     return bool(compact) and all(marker in compact for marker in source.page_markers)
 
 
+def bearing_translation_key(evidence):
+    for source in _SOURCES.values():
+        if (evidence.get("answer") == source.answer and evidence.get("manual") == source.manual
+                and evidence.get("pdf_page") == source.pdf_page):
+            return "bearing_" + source.engines[0]
+    return None
+
+
 def bearing_cap_answer(engine: str, question: str, materials_dir: Path | str) -> dict | None:
     """Return a cited, engine-scoped bearing-cap torque answer or abstain.
 

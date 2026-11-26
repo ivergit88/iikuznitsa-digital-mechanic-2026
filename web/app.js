@@ -13,13 +13,14 @@ const percent = n => n == null ? "нет оценки" : Math.round(n * 100) + "
 const date = s => new Date(s).toLocaleDateString("ru-RU", {day:"2-digit",month:"2-digit",year:"numeric",timeZone:"Europe/Moscow"});
 const quality = {good:"хорошее",warning:"помехи",bad:"непригодная запись"};
 const statuses = {normal:"норма",anomaly:"отклонение",check_failed:"сбой записи"};
+const chatInput = setupChatInput(controls);
 function message(text="", error=false) {
   $("message").textContent = text;
   $("message").className = error ? "error" : "";
 }
 function controls() {
   $("diagnose").disabled = busy || generation == null;
-  $("ask").disabled = busy || generation == null;
+  chatInput.update(busy || generation == null);
   document.querySelectorAll("button.action-btn").forEach(b=>b.disabled=busy);
 }
 function focusResult(node) {
@@ -42,6 +43,7 @@ async function api(path, data) {
 let selectionQueue = Promise.resolve();
 async function changePair() {
   const rev = ++revision;
+  chatInput.reset();
   const pair = {vehicle_id:selected.vehicle_id, session_id:$("session").value};
   generation = null; diagnosis = draft = null; busy = false;
   $("draft").replaceChildren(); $("conversation").replaceChildren();
@@ -68,7 +70,7 @@ function setVehicle() {
 function filterVehicles() {
   const query=$("vehicleSearch").value.trim().toLocaleLowerCase("ru-RU");
   const currentId=$("vehicle").value;
-  const matches=fleet.filter(v=>[v.vehicle_id,v.name,v.engine].join(" ").toLocaleLowerCase("ru-RU").includes(query));
+  const matches=fleet.filter(v=>matchesVehicle(v,query));
   const current=fleet.find(v=>v.vehicle_id===currentId);
   const visible=current && !matches.some(v=>v.vehicle_id===currentId)?[current,...matches]:matches;
   $("vehicle").replaceChildren(...visible.map(v=>option(v.vehicle_id+" · "+v.name+" · "+v.engine,v.vehicle_id)));
@@ -76,7 +78,9 @@ function filterVehicles() {
   $("vehicleCount").textContent=query?`Найдено машин: ${matches.length} из ${fleet.length}`:`В парке ${fleet.length} машин. Ищите по номеру, модели или двигателю.`;
 }
 const plateInput=$("platePhoto");
+let photoRevision=0;
 plateInput.onchange=()=>{
+  photoRevision++;
   $("readPlate").disabled=!plateInput.files?.length;
   $("plateCandidates").hidden=true;
   $("plateList").replaceChildren();
@@ -105,12 +109,14 @@ async function plateImage(file) {
 }
 $("readPlate").onclick=async()=>{
   const file=plateInput.files?.[0];if(!file)return;
+  const version=++photoRevision;
   const button=$("readPlate");button.disabled=true;$("plateState").textContent="Распознаю номер…";
   $("plateCandidates").hidden=true;$("plateList").replaceChildren();$("confirmPlate").disabled=true;
   try {
     const blob=await plateImage(file);
     const response=await fetch("/api/plate-read",{method:"POST",headers:{"Content-Type":blob.type},body:blob});
     let result={};try{result=await response.json();}catch{}
+    if(version!==photoRevision)return;
     if(!response.ok) throw new Error(typeof result.detail==="string"?result.detail:"Распознавание недоступно. Выберите машину вручную.");
     if(result.text) $("plateState").textContent=result.text;
     const candidates=Array.isArray(result.matches)?result.matches.filter(m=>fleet.some(v=>v.vehicle_id===m.vehicle_id)):[];
@@ -127,8 +133,8 @@ $("readPlate").onclick=async()=>{
     $("plateCandidates").hidden=false;
     $("plateState").textContent=result.message||`Найдено вариантов: ${candidates.length}. Проверьте карточку и подтвердите выбор.`;
   } catch(error) {
-    $("plateState").textContent=(error instanceof TypeError)?"Распознавание временно недоступно. Выберите машину вручную.":error.message;
-  } finally {button.disabled=!plateInput.files?.length;}
+    if(version===photoRevision) $("plateState").textContent=(error instanceof TypeError)?"Распознавание временно недоступно. Выберите машину вручную.":error.message;
+  } finally {if(version===photoRevision) button.disabled=!plateInput.files?.length;}
 };
 $("confirmPlate").onclick=async()=>{
   const chosen=document.querySelector('input[name="plate-choice"]:checked');if(!chosen)return;
@@ -221,8 +227,10 @@ function showDiagnosis(response) {
   if(workEvidence && workEvidence!==basis) citations.append(citedPage("Порядок проверки",workEvidence));
   if(s.specification) citations.append(citedPage("Номинал двигателя",s.specification));
   if(citations.childElementCount) quick.append(quickFact("Источник",citations));
-  const parts=el("p",s.parts?.length?s.parts.join(", "):"Подтвержденных деталей нет.","detail");
-  quick.append(quickFact("Подтвержденные детали",parts));
+  if(s.tone==="anomaly"){
+    const parts=el("p",s.parts?.length?s.parts.join(", "):"Подтвержденных деталей нет.","detail");
+    quick.append(quickFact("Подтвержденные детали",parts));
+  }
   box.append(quick);
   if(s.specification) headingAndText(box,"Норматив двигателя",s.specification.specification||s.specification.answer);
   if(workEvidence?.answer){
@@ -239,6 +247,7 @@ function showDiagnosis(response) {
     box.append(details);
   }
   headingAndText(box,"Риск",s.risk);
+  if(s.context_sources?.length) box.append(refs(s.context_sources));
   const metrics=el("div",undefined,"metrics");
   metrics.append(el("span","Качество: "+(quality[d.signal_quality]||d.signal_quality)));
   if(d.anomaly_score!=null) metrics.append(el("span","Отклонение: "+percent(d.anomaly_score)));
@@ -249,44 +258,90 @@ function showDiagnosis(response) {
   showHistory();
   focusResult(document.querySelector(".result"));
 }
-function makeDraft() {return run(async()=>{const res=await api("draft",{generation});return ()=>showDraft(res);},"Подготовка состава заявки…");}
+function makeDraft() {return prepareDraft(false);}
+function prepareDraft(damagedInsulator) {
+  return run(async()=>{
+    const res=await api("draft",{generation,damaged_insulator:damagedInsulator});
+    return ()=>showDraft(res);
+  },"Подготовка состава заявки…");
+}
 function showDraft(res) {
   draft=res; const p=res.payload, box=$("draft");
+  if(res.state==="sent") {showReceipt(res.ticket_id);return;}
   box.replaceChildren(el("h2","Заявка на дефектовку"));
   box.append(el("p",p.vehicle_id+" · "+p.session_id+" · "+p.anomaly_type,"context"));
   headingAndText(box,"Заключение",p.conclusion);
   headingAndText(box,"Приоритет",({low:"Низкий",medium:"Средний",high:"Высокий"})[p.urgency]+(res.urgency_reason ? ". "+res.urgency_reason : ""));
   const list=el("ul");p.operations.forEach(w=>list.append(el("li",w)));box.append(el("h3","Работы"),list);
   headingAndText(box,"Запасные части",p.spare_parts.length ? p.spare_parts.join(", ") : "Перечень пуст.");
-  box.append(refs(p.references),button("Подтвердить и отправить",sendTicket,"primary action-btn draftbtn"));
+  box.append(refs(p.references));
+  if(res.inspection_option){
+    const inspection=el("details",undefined,"inspection");
+    inspection.append(el("summary","Результат осмотра свечи"));
+    inspection.append(el("p","Повреждение изолятора проверяет механик при осмотре свечи. Основание для замены и тип свечи указаны в руководстве."));
+    inspection.append(refs(res.inspection_option.evidence));
+    const confirmed=res.inspection_option.confirmed;
+    inspection.append(button(confirmed?"Убрать замену свечи":"Обнаружен повреждённый изолятор. Добавить замену",
+      ()=>prepareDraft(!confirmed),"action-btn"));
+    box.append(inspection);
+  }
+  box.append(button("Подтвердить и отправить",sendTicket,"primary action-btn draftbtn"));
   focusResult(box);
 }
 function sendTicket() {return run(async()=>{
   const r=await api("confirm",{generation,draft_id:draft.draft_id});
-  return ()=>{
-    const receipt=el("p","Заявка принята · "+r.ticket_id,"receipt");receipt.setAttribute("role","status");receipt.tabIndex=-1;
+  return ()=>showReceipt(r.ticket_id);
+},"Отправка в тестовую ТОиР…");}
+function showReceipt(ticketId) {
+    const receipt=el("p","Заявка принята · "+ticketId,"receipt");receipt.setAttribute("role","status");receipt.tabIndex=-1;
     $("draft").replaceChildren(receipt,el("p",selected.vehicle_id+" · "+$("session").value,"context"));
     $("verdict").querySelector(".draftbtn")?.remove();
     draft=null; showHistory();
     focusResult(receipt);
-  };
-},"Отправка в тестовую ТОиР…");}
-function chatTurn(who,text,evidence) {
-  const turn=el("div",undefined,"turn"); turn.append(el("b",who),el("p",text)); if(evidence?.length)turn.append(refs(evidence));
+}
+function chatTurn(who,text,evidence,reply) {
+  const turn=el("div",undefined,"turn");
+  const words=chatInput.copy();
+  turn.lang=chatInput.language();
+  turn.append(el("b",who),el("p",text));
+  if(reply?.original_text) {
+    const details=el("details");
+    details.append(el("summary",words.original));
+    for(const original of [reply.russian_question,reply.original_text]) {
+      const paragraph=el("p",original);paragraph.lang="ru";details.append(paragraph);
+    }
+    turn.append(details);
+  }
+  if(evidence?.length)turn.append(refs(evidence));
   $("conversation").append(turn);$("conversation").scrollTop=$("conversation").scrollHeight;
 }
 $("askform").onsubmit=e=>{
   e.preventDefault(); const question=$("question").value.trim();
-  if(!question||busy)return;
-  chatTurn("Вы",question); $("question").value="";
-  run(async()=>{const r=await api("ask",{generation,question});return ()=>{
-    if(r.kind==="diagnosis"){showDiagnosis(r);chatTurn("Механик","Результат проверки обновлен.");}
-    else if(r.kind==="draft"){showDraft(r);chatTurn("Механик","Проверьте состав заявки и подтвердите отправку.");}
-    else chatTurn("Механик",r.text,r.evidence);
-  };},"Проверяю по руководству двигателя…");
+  if(!question||$("ask").disabled)return;
+  const words=chatInput.copy(), language=chatInput.language(), sentGeneration=generation;
+  chatTurn(words.you,question); $("question").value="";
+  run(async()=>{
+    let r;
+    try {r=await api("ask",{generation,question,language});}
+    catch(error) {if(!$("question").value && generation===sentGeneration) $("question").value=question; throw error;}
+    return ()=>{
+      if(r.kind==="diagnosis"){showDiagnosis(r);logDiagnosis(r);}
+      else if(r.kind==="draft"){showDraft(r);chatTurn(words.mechanic,r.text||"Проверьте состав заявки и подтвердите отправку.");}
+      else chatTurn(words.mechanic,r.text,r.evidence,r);
+    };
+  },words.progress);
 };
-$("diagnose").onclick=()=>run(async()=>{const r=await api("diagnose",{generation});return ()=>showDiagnosis(r);},"Получаю результат проверки…");
+function logDiagnosis(result) {
+  const s=result.summary, d=result.diagnostic;
+  const text=result.text||[s.title,s.hypothesis,s.quality_note,s.next_step].filter(Boolean).join(". ").replaceAll("..",".");
+  chatTurn(chatInput.copy().mechanic,d.vehicle_id+" · "+d.session_id+"\n"+text,s.evidence?.slice(0,1));
+}
+$("diagnose").onclick=()=>run(async()=>{
+  const r=await api("diagnose",{generation,language:chatInput.language()});
+  return ()=>{showDiagnosis(r);logDiagnosis(r);};
+},"Получаю результат проверки…");
 $("vehicle").onchange=()=>{
+  photoRevision++;
   $("vehicleSearch").value="";filterVehicles();
   $("plateState").textContent="";$("plateLookup").open=false;
   $("plateCandidates").hidden=true;$("platePhoto").value="";
@@ -311,6 +366,7 @@ function showHistory(){
   const r=revision;api("receipts").then(data=>{if(r===revision&&data.length)box.append(el("h3","Заявки этой машины"),...data.map(item=>el("p",item.session_id+" · "+(item.ticket_id||item.state),"context")));}).catch(()=>{});
 }
 function viewFleet(active) {
+  if(active){chatInput.reset();controls();}
   $("work").hidden=active;$("fleetview").hidden=!active;
   for(const [id,flag] of [["worktab",!active],["fleettab",active]]) {
     if(flag)$(id).setAttribute("aria-current","page");else $(id).removeAttribute("aria-current");
@@ -327,7 +383,7 @@ function renderFleet(filter){
     const b=button(g+" · "+count,()=>renderFleet(g)); b.setAttribute("aria-pressed",String(g===filter));return b;
   }));
   const query=fleetQuery.toLocaleLowerCase("ru-RU");
-  const filtered=vlist.filter(x=>(filter==="Все"||x.v.band===filter)&&[x.v.vehicle_id,x.v.name,x.v.engine].join(" ").toLocaleLowerCase("ru-RU").includes(query));
+  const filtered=vlist.filter(x=>(filter==="Все"||x.v.band===filter)&&matchesVehicle(x.v,query));
   $("fleetCount").textContent=query?`Найдено машин: ${filtered.length} из ${fleet.length}`:`Показано машин: ${filtered.length}`;
   $("fleetlist").replaceChildren(...filtered.map(({v,s})=>{
     const b=button("",async()=>{viewFleet(false);$("vehicleSearch").value="";filterVehicles();$("vehicle").value=v.vehicle_id;await setVehicle();document.querySelector(".history").open=true;focusResult(document.querySelector(".history summary"));},"fleetrow");

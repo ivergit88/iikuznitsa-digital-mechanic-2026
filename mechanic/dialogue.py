@@ -19,8 +19,12 @@ def safe_observation(text):
 
 
 def question_kind(question):
-    q = question.casefold()
-    if re.search(r"перег|своим ходом|можно (ли )?(ехать|ездить)|выпусти.*рейс|доехать|на базу", q):
+    q = question.casefold().strip(" .?!")
+    if re.fullmatch(r"(?:(?:получить|покажи|получи|сделай|проведи|запусти|начни|запустите) диагностику(?: двигателя| мотора)?|диагностика двигателя)", q):
+        return "diagnose"
+    if q in {"сравни с предыдущей проверкой", "покажи историю проверок", "покажи историю машины"}:
+        return "history"
+    if re.search(r"\bперег(?:он|на[тьл])|своим ходом|можно (ли )?(ехать|ездить)|выпусти.*рейс|доехать|на базу", q):
         return "travel"
     return "manual"
 
@@ -49,7 +53,7 @@ def describe(diagnostic, evidence):
         return dict(base, title="Запись непригодна", next_step="Повторите акустический замер.",
                     observation=safe_observation(diagnostic.get("description")), tone="failed")
     if status == "normal":
-        return dict(base, title="Отклонений не обнаружено", next_step="Сохраните результат этой проверки.",
+        return dict(base, title="Отклонений не обнаружено", next_step="Продолжайте штатную эксплуатацию по регламенту парка. Решение о выпуске принимает ОТК.",
                     observation="Акустическая проверка завершена.", tone="normal")
     if status != "anomaly":
         raise ValueError("Неизвестный статус проверки.")
@@ -125,8 +129,6 @@ def plan_turn(question, engine, evidence, context, runtime: Path):
     evidence = verified or evidence
     candidates = [{"id": i, "passage": (row.get("answer") or row["quote"])[:420]}
                   for i, row in enumerate(evidence[:4], 1)]
-    model = os.getenv("MODEL_NAME", "qwen2.5:7b")
-    base = os.getenv("MODEL_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
     instructions = CHAT_INSTRUCTIONS
     if verified:
         instructions = ("Выбери отрывок, прямо отвечающий на вопрос о данном двигателе. "
@@ -137,32 +139,41 @@ def plan_turn(question, engine, evidence, context, runtime: Path):
         user_data["контекст"] = context
     messages = [{"role":"system", "content":instructions},
                 {"role":"user", "content":json.dumps(user_data,ensure_ascii=False)}]
+    decision, mode = model_json(messages, runtime, "chat_tool", 42)
+    if decision is None:
+        return "manual", None, mode
+    tool = "manual" if verified else decision.get("tool")
+    if not verified and tool in ("history", "draft", "diagnose", "travel"):
+        return tool, None, "model"
+    if tool != "manual":
+        return "manual", None, "unavailable"
+    return tool, select_answer(engine, evidence[:len(candidates)], decision.get("id")), "model"
+
+
+def model_json(messages, runtime, step, max_tokens):
+    model = os.getenv("MODEL_NAME", "qwen2.5:7b")
+    base = os.getenv("MODEL_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
     key = os.getenv("MODEL_API_KEY")
     headers = {"Authorization": "Bearer " + key} if key else {}
     if not MODEL_SLOT.acquire(timeout=1):
-        return "manual", None, "busy"
+        return None, "busy"
     started = time.monotonic()
     try:
         response = httpx.post(base + "/chat/completions", headers=headers, timeout=65,
                               json={"model":model, "messages":messages, "temperature":0,
-                                    "max_tokens":42, "response_format":{"type":"json_object"}})
+                                    "max_tokens":max_tokens, "response_format":{"type":"json_object"}})
         response.raise_for_status()
         result = response.json()
         usage = result.get("usage", {})
         with (runtime / "usage.jsonl").open("a", encoding="utf-8") as out:
-            out.write(json.dumps({"time":round(time.time()), "step":"chat_tool", "model":model,
+            out.write(json.dumps({"time":round(time.time()), "step":step, "model":model,
                                   "input":usage.get("prompt_tokens"), "output":usage.get("completion_tokens"),
                                   "seconds":round(time.monotonic()-started,2)})+"\n")
         decision = json.loads(result["choices"][0]["message"]["content"])
-        tool = "manual" if verified else decision.get("tool")
-        if not verified and tool in ("history", "draft", "diagnose", "travel"):
-            return tool, None, "model"
-        if tool != "manual":
-            return "manual", None, "unavailable"
-        return tool, select_answer(engine, evidence[:len(candidates)], decision.get("id")), "model"
+        return (decision, "model") if isinstance(decision, dict) else (None, "unavailable")
     except (httpx.HTTPError, KeyError, IndexError, AttributeError, ValueError, OSError) as exc:
         LOG.warning("Model selection unavailable: %s",type(exc).__name__)
-        return "manual", None, "unavailable"
+        return None, "unavailable"
     finally:
         MODEL_SLOT.release()
 

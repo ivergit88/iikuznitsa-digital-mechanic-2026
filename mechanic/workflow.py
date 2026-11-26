@@ -17,6 +17,7 @@ from pathlib import Path
 
 import httpx
 from .dialogue import describe
+from .compatibility import incompatibility
 
 LOG = logging.getLogger(__name__)
 _LOCKS: dict[str, threading.RLock] = {}
@@ -242,6 +243,8 @@ class Workflow:
             }
             if isinstance(operation, str) and operation.strip():
                 item["operation"] = operation.strip()
+            if isinstance(row.get("part"), str) and row["part"].strip():
+                item["part"] = row["part"].strip()
             trusted.append(item)
         return trusted
 
@@ -256,6 +259,9 @@ class Workflow:
             raise ValueError("В диагностике нет подтверждённого типа отклонения.")
         card = self._by_id[vehicle_id]
         engine = card.get("engine_model")
+        mismatch = incompatibility(engine, diagnostic)
+        if mismatch:
+            raise ValueError(mismatch)
         scoped = self._trusted_evidence(evidence, engine)
         if not scoped:
             raise ValueError("Для этого двигателя не найден источник с применимой операцией.")
@@ -285,7 +291,7 @@ class Workflow:
             # High is restricted to structured high-risk classes with strong, good-quality evidence.
             "urgency": "high" if high_risk and strong_signal else "medium",
             "operations": operations,
-            "spare_parts": [],
+            "spare_parts": list(dict.fromkeys(row["part"] for row in scoped if row.get("part"))),
             "references": [{"manual": manual, "pdf_page": page} for manual, page in references],
         }
 
@@ -324,9 +330,11 @@ class Workflow:
                 for old in previous:
                     if old["state"] in {"sending", "uncertain"}:
                         raise RuntimeError("По этой проверке есть отправка с неизвестным результатом. Новая отправка заблокирована.")
+                    if old["state"] == "sent":
+                        return {"draft_id":old["draft_id"], "payload":json.loads(old["payload_json"]),
+                                "state":"sent", "ticket_id":old["ticket_id"],
+                                "urgency_reason":self._urgency_reason(authoritative)}
                     if old["payload_json"] == payload_json:
-                        if old["state"] == "sent":
-                            return {"draft_id": old["draft_id"], "payload": payload, "state": "sent", "ticket_id": old["ticket_id"], "urgency_reason": self._urgency_reason(authoritative)}
                         if old["state"] == "rejected":
                             raise RuntimeError("ТОиР уже отклонила такую заявку. Повторная отправка заблокирована.")
                         if old["state"] == "draft" and old["generation"] == generation:
