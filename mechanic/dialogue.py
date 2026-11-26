@@ -53,6 +53,8 @@ def weak_confidence(measurement):
 
 
 def fleet_action(measurement):
+    if measurement.get("classification_conflict"):
+        return "Повторить замер"
     if measurement["status"] == "check_failed" or measurement["signal_quality"] == "bad":
         return "Повторить замер"
     if measurement["status"] == "normal":
@@ -65,6 +67,14 @@ def describe(diagnostic, evidence):
     quality = diagnostic.get("signal_quality")
     base = {"can_draft": False, "evidence": [], "risk": "", "observation": "",
             "hypothesis": "", "parts": [], "quality_note": "", "procedure": None, "specification": None}
+    if diagnostic.get("classification_conflict") or status == "classification_conflict":
+        message = diagnostic.get("classification_conflict_reason") or (
+            "Класс ML не подтверждён карточкой двигателя. Повторите замер или "
+            "передайте машину специалисту на осмотр."
+        )
+        return dict(base, title="Ошибка классификации", tone="guard",
+                    next_step="Повторите замер или передайте машину специалисту на осмотр.",
+                    risk=message, classification_conflict=True)
     if status == "check_failed" or quality == "bad":
         return dict(base, title="Запись непригодна", next_step="Повторите акустический замер.",
                     observation=safe_observation(diagnostic.get("description")), tone="failed")

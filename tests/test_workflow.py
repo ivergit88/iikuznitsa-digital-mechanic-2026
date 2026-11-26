@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -280,13 +281,16 @@ def test_lost_ticket_response_is_durable_uncertain_and_never_retried(flow_env):
 
 def test_two_concurrent_confirmations_make_one_post_and_share_receipt(flow_env):
     flow, generation, diagnostic = anomalous_flow(flow_env)
-    draft = flow.draft(generation, diagnostic, evidence())
+    draft = flow.draft(generation, diagnostic, evidence(), urgency="low")
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = [executor.submit(flow.confirm, generation, draft["draft_id"]) for _ in range(2)]
         results = [future.result(timeout=5) for future in futures]
 
     assert {result["ticket_id"] for result in results} == {"TKT-0001"}
-    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+    sent_payloads = [body for route, body in MockHandler.records if route == "/tickets"]
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0] == draft["payload"]
+    assert sent_payloads[0]["urgency"] == "low"
 
 
 def test_client_cannot_replace_authoritative_diagnosis_or_invent_parts(flow_env):
@@ -314,3 +318,103 @@ def test_priority_uses_conservative_quality_and_confidence_rule(flow_env):
     diagnostic = flow.diagnose(generation)
     with pytest.raises(ValueError, match="порог"):
         flow.draft(generation, diagnostic, evidence())
+
+
+def test_mechanic_can_lower_recommended_urgency_and_confirm_exact_preview(flow_env):
+    path, db_path, url = flow_env
+    flow = Workflow(path, db_path, url, url)
+    generation = flow.select("HIGH", "S-0001")
+    diagnostic = flow.diagnose(generation)
+
+    recommended = flow.draft(generation, diagnostic, evidence())
+    assert recommended["recommended_urgency"] == "high"
+    assert recommended["payload"]["urgency"] == "high"
+    assert "рекомендац" in recommended["urgency_reason"].lower()
+
+    revised = flow.draft(generation, diagnostic, evidence(), urgency="low")
+    assert revised["recommended_urgency"] == "high"
+    assert revised["payload"]["urgency"] == "low"
+    assert "механик" in revised["urgency_reason"].lower()
+    assert "с высокого" in revised["urgency_reason"]
+    assert "на низкий" in revised["urgency_reason"]
+    with pytest.raises(ValueError, match="устарел"):
+        flow.confirm(generation, recommended["draft_id"])
+
+    result = flow.confirm(generation, revised["draft_id"])
+    ticket_payload = [body for route, body in MockHandler.records if route == "/tickets"]
+    assert result["ticket_id"] == "TKT-0001"
+    assert ticket_payload == [revised["payload"]]
+
+
+def test_same_mechanic_urgency_choice_is_idempotent_and_different_choice_revises(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    first = flow.draft(generation, diagnostic, evidence(), urgency="medium")
+    repeated = flow.draft(generation, diagnostic, evidence(), urgency="medium")
+    assert repeated["draft_id"] == first["draft_id"]
+    assert repeated["payload"] == first["payload"]
+    assert repeated["recommended_urgency"] == "medium"
+    assert "механик" in repeated["urgency_reason"].lower()
+    assert "совпадает" in repeated["urgency_reason"].lower()
+
+    revised = flow.draft(generation, diagnostic, evidence(), urgency="low")
+    assert revised["draft_id"] != first["draft_id"]
+    assert revised["payload"]["urgency"] == "low"
+    with pytest.raises(ValueError, match="Черновик устарел"):
+        flow.confirm(generation, first["draft_id"])
+
+
+@pytest.mark.parametrize("urgency", ["urgent", "HIGH", "", 1, False])
+def test_invalid_mechanic_urgency_is_rejected_without_replacing_valid_draft(flow_env, urgency):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    existing = flow.draft(generation, diagnostic, evidence())
+
+    with pytest.raises(ValueError, match="приоритет"):
+        flow.draft(generation, diagnostic, evidence(), urgency=urgency)
+
+    assert flow.confirm(generation, existing["draft_id"])["ticket_id"] == "TKT-0001"
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def test_mechanic_cannot_change_urgency_after_send_or_uncertain_attempt(flow_env):
+    path, db_path, url = flow_env
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    initial = flow.draft(generation, diagnostic, evidence(), urgency="low")
+    receipt = flow.confirm(generation, initial["draft_id"])
+
+    frozen = flow.draft(generation, diagnostic, evidence(), urgency="high")
+    assert frozen["state"] == "sent"
+    assert frozen["ticket_id"] == receipt["ticket_id"]
+    assert frozen["payload"] == initial["payload"]
+    assert frozen["payload"]["urgency"] == "low"
+    repeated = Workflow(path, db_path, url, url).confirm(generation, initial["draft_id"])
+    assert repeated["ticket_id"] == receipt["ticket_id"]
+    assert repeated["duplicate"] is True
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def test_mechanic_cannot_change_urgency_after_uncertain_attempt(flow_env):
+    uncertain_flow, generation, diagnostic = anomalous_flow(flow_env)
+    pending = uncertain_flow.draft(generation, diagnostic, evidence())
+    MockHandler.drop_ticket_response = True
+    with pytest.raises(RuntimeError, match="неизвест"):
+        uncertain_flow.confirm(generation, pending["draft_id"])
+    with pytest.raises(RuntimeError, match="неизвест"):
+        uncertain_flow.draft(generation, diagnostic, evidence(), urgency="low")
+
+
+def test_legacy_draft_without_urgency_choice_migrates_and_stays_confirmable(flow_env):
+    path, db_path, url = flow_env
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    draft = flow.draft(generation, diagnostic, evidence())
+    reviewed_payload = draft["payload"]
+    with sqlite3.connect(db_path) as db:
+        db.execute("ALTER TABLE drafts DROP COLUMN urgency_choice")
+
+    migrated = Workflow(path, db_path, url, url)
+    repeated = migrated.draft(generation, diagnostic, evidence())
+    assert repeated["draft_id"] == draft["draft_id"]
+    assert repeated["payload"] == reviewed_payload
+    result = migrated.confirm(generation, draft["draft_id"])
+    ticket_payload = [body for route, body in MockHandler.records if route == "/tickets"]
+    assert result["ticket_id"] == "TKT-0001"
+    assert ticket_payload == [reviewed_payload]

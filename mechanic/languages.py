@@ -36,6 +36,10 @@ TEXT = {
     "anomaly": ("Og'ish aniqlandi. Birinchi tekshiruv va uning manbasi ruscha xulosada ko'rsatilgan.",
                 "विचलन मिला। रूसी निष्कर्ष में पहली जाँच और उसका स्रोत देखें।"),
     "scope": ("Savol boshqa dvigatel haqida. Shu dvigatelli mashinani tanlang.", "सवाल दूसरे इंजन के बारे में है। उस इंजन वाला वाहन चुनें।"),
+    "classification_conflict": (
+        "Tanlangan benzinli dvigatel kartasi dizel nosozligi sinfini tasdiqlamaydi. O'lchovni takrorlang yoki mashinani mutaxassisga ko'rsating; bu natija bo'yicha ish yoki ariza bermang.",
+        "चुने गए पेट्रोल इंजन का कार्ड डीज़ल खराबी वर्ग की पुष्टि नहीं करता। माप दोहराएँ या विशेषज्ञ से निरीक्षण कराएँ; इस परिणाम पर काम या अनुरोध न बनाएँ।",
+    ),
     "missing": ("Bu dvigatel qo'llanmasida javob tasdiqlanmadi. Uzel va sharoitni aniqlashtiring.", "इस इंजन की पुस्तिका में जवाब की पुष्टि नहीं हुई। पुर्जे और परिस्थितियों का विवरण दें।"),
     "unavailable": ("Model hozir javob bera olmaydi. Savolni qayta yuboring.", "मॉडल अभी उत्तर नहीं दे सका। सवाल दोबारा भेजें।"),
     "ocr_navigation": ("Chizmada o'xshash belgi topildi. Asl sahifada detal belgisi va dvigatel turini tekshiring.", "चित्र में मिलता-जुलता संकेत मिला। मूल पृष्ठ पर पुर्जे और इंजन का प्रकार जाँचें।"),
@@ -113,6 +117,8 @@ def localized_reply(reply, language, runtime):
     kind = reply.get("kind")
     if kind == "diagnosis":
         summary = reply["summary"]
+        if summary.get("classification_conflict"):
+            return dict(reply, text=TEXT["classification_conflict"][index])
         key = "repeat" if summary["tone"] == "failed" or summary["next_step"].startswith("Повторите") else summary["tone"]
         return dict(reply, text=TEXT[key][index])
     if kind == "draft":
@@ -121,7 +127,7 @@ def localized_reply(reply, language, runtime):
     mode = reply.get("mode")
     if mode == "busy":
         mode = "unavailable"
-    if mode in {"guard","scope","unavailable","page_review","ocr_navigation","source_conflict","unresolved_conflict"}:
+    if mode in {"guard","scope","unavailable","page_review","ocr_navigation","source_conflict","unresolved_conflict","classification_conflict"}:
         key = mode
     elif not reply.get("evidence"):
         key = "missing"

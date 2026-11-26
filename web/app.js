@@ -22,7 +22,7 @@ function controls() {
   $("diagnose").disabled = busy || generation == null;
   $("askShortcut").disabled = busy || generation == null;
   chatInput.update(busy || generation == null);
-  document.querySelectorAll("button.action-btn").forEach(b=>b.disabled=busy);
+  document.querySelectorAll("button.action-btn,#draftUrgency").forEach(b=>b.disabled=busy);
 }
 function focusResult(node) {
   if (!node) return;
@@ -278,32 +278,66 @@ function showDiagnosis(response) {
     details.append(el("summary",`Другие страницы руководства (${remaining.length})`),refs(remaining));
     box.append(details);
   }
-  headingAndText(box,"Риск",s.risk);
+  headingAndText(box,s.classification_conflict?"Почему результат отклонён":"Риск",s.risk);
   if(s.context_sources?.length) box.append(refs(s.context_sources));
   const metrics=el("div",undefined,"metrics");
   metrics.append(el("span","Качество: "+(quality[d.signal_quality]||d.signal_quality)));
   if(d.anomaly_score!=null) metrics.append(el("span","Отклонение: "+percent(d.anomaly_score)));
   if(d.confidence!=null) metrics.append(el("span","Уверенность: "+percent(d.confidence)));
-  box.append(metrics);
+  if(s.classification_conflict){
+    const raw=el("details");
+    raw.append(el("summary","Исходные оценки модели"),metrics);
+    box.append(raw);
+  }else box.append(metrics);
   if(s.quality_note) box.append(el("p",s.quality_note,"detail"));
   if(s.can_draft) box.append(button("Подготовить заявку",makeDraft,"primary action-btn draftbtn"));
   showHistory();
   focusResult(document.querySelector(".result"));
 }
 function makeDraft() {return prepareDraft(false);}
-function prepareDraft(damagedInsulator) {
+function prepareDraft(damagedInsulator, urgency=null, focusUrgency=false) {
   return run(async()=>{
-    const res=await api("draft",{generation,damaged_insulator:damagedInsulator});
-    return ()=>showDraft(res);
+    const currentRevision=revision;
+    try {
+      const res=await api("draft",{generation,damaged_insulator:damagedInsulator,urgency});
+      return ()=>{
+        showDraft(res,focusUrgency);
+      };
+    } catch(error) {
+      if(currentRevision===revision && draft) {
+        draft=null;
+        $("draft").replaceChildren(el("p","Проверьте состав и срок ещё раз перед отправкой."),
+          button("Обновить черновик",()=>prepareDraft(damagedInsulator,urgency),"action-btn"));
+      }
+      throw error;
+    }
   },"Подготовка состава заявки…");
 }
-function showDraft(res) {
+const urgencyLabels={
+  high:"Высокий - до выпуска в рейс",
+  medium:"Средний - на ближайшем ТО",
+  low:"Низкий - следующая проверка"
+};
+const urgencyTerms={
+  high:"До выпуска в рейс.", medium:"На ближайшем ТО. До осмотра машина под наблюдением.",
+  low:"На следующей проверке."
+};
+function showDraft(res,focusUrgency=false) {
   draft=res; const p=res.payload, box=$("draft");
   if(res.state==="sent") {showReceipt(res.ticket_id);return;}
   box.replaceChildren(el("h2","Заявка на дефектовку"));
   box.append(el("p",p.vehicle_id+" · "+p.session_id+" · "+p.anomaly_type,"context"));
   headingAndText(box,"Заключение",p.conclusion);
-  headingAndText(box,"Приоритет",({low:"Низкий",medium:"Средний",high:"Высокий"})[p.urgency]+(res.urgency_reason ? ". "+res.urgency_reason : ""));
+  const field=el("div",undefined,"draft-urgency");
+  const label=el("label","Срок дефектовки"); label.htmlFor="draftUrgency";
+  const select=el("select"); select.id=label.htmlFor;
+  for(const [value,name] of Object.entries(urgencyLabels)) select.add(option(name,value));
+  select.value=p.urgency;
+  select.setAttribute("aria-describedby","urgencyTerm urgencyAdvice");
+  select.onchange=()=>prepareDraft(Boolean(res.inspection_option?.confirmed),select.value,true);
+  const term=el("p",urgencyTerms[p.urgency],"detail"); term.id="urgencyTerm";
+  const advice=el("p",res.urgency_reason,"context"); advice.id="urgencyAdvice";
+  field.append(label,select,term,advice); box.append(field);
   const list=el("ul");p.operations.forEach(w=>list.append(el("li",w)));box.append(el("h3","Работы"),list);
   headingAndText(box,"Запасные части",p.spare_parts.length ? p.spare_parts.join(", ") : "Перечень пуст.");
   box.append(refs(p.references));
@@ -314,11 +348,12 @@ function showDraft(res) {
     inspection.append(refs(res.inspection_option.evidence));
     const confirmed=res.inspection_option.confirmed;
     inspection.append(button(confirmed?"Убрать замену свечи":"Обнаружен повреждённый изолятор. Добавить замену",
-      ()=>prepareDraft(!confirmed),"action-btn"));
+      ()=>prepareDraft(!confirmed,p.urgency),"action-btn"));
     box.append(inspection);
   }
   box.append(button("Подтвердить и отправить",sendTicket,"primary action-btn draftbtn"));
-  focusResult(box);
+  if(focusUrgency) select.focus({preventScroll:true});
+  else focusResult(box);
 }
 function sendTicket() {return run(async()=>{
   const r=await api("confirm",{generation,draft_id:draft.draft_id});
@@ -393,7 +428,8 @@ function showHistory(){
     if(s.anomaly_score!=null){const fill=el("span");fill.style.width=percent(s.anomaly_score);track.append(fill);}
     track.setAttribute("aria-hidden","true");
     const labels=el("div",undefined,"history-labels");
-    labels.append(el("strong",s.session_id),el("small",date(s.checked_at)+" · "+(statuses[s.status]||s.status)));
+    const state=s.classification_conflict?"ошибка классификации":(statuses[s.status]||s.status);
+    labels.append(el("strong",s.session_id),el("small",date(s.checked_at)+" · "+state));
     row.append(labels,track,el("span",s.anomaly_score==null?"Сбой записи":percent(s.anomaly_score),"history-score"));
     rows.append(row);
   }

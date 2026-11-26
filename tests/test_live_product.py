@@ -33,7 +33,16 @@ def test_s1_and_s2():
         assert page.content.startswith(b"\x89PNG")
         preview = call(client,"draft",turn)
         assert preview["payload"]["spare_parts"] == [] and preview["payload"]["operations"]
-        req = {**turn, "draft_id":preview["draft_id"]}
+        assert preview["recommended_urgency"] == preview["payload"]["urgency"] == "medium"
+        assert client.post("/api/draft",json={**turn,"urgency":"urgent"}).status_code == 422
+        reviewed = call(client,"draft",{**turn,"urgency":"low"})
+        assert reviewed["recommended_urgency"] == "medium"
+        assert reviewed["payload"]["urgency"] == "low"
+        assert reviewed["draft_id"] != preview["draft_id"]
+        assert client.post("/api/confirm",json={**turn,"draft_id":preview["draft_id"]}).status_code == 409
+        req = {**turn, "draft_id":reviewed["draft_id"]}
+        assert client.post("/api/confirm",json={**req,"urgency":"high"}).status_code == 422
+        assert client.get("/api/receipts").json() == []
         receipt = call(client,"confirm",req)
         assert receipt["ticket_id"].startswith("TKT-")
         repeated = client.post("/api/confirm",json=req)

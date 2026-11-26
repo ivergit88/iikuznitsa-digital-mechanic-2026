@@ -14,20 +14,22 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import pymupdf
 from starlette.concurrency import run_in_threadpool
 
 from .dialogue import context_passages, describe, fleet_action, foreign_engine, plan_turn, question_kind, requires_table_check, unresolved_source_conflict
 from .manuals import Manuals
 from .languages import localized_reply, russian_question
-from .compatibility import incompatibility
+from .compatibility import fuel_classification_conflict, incompatibility
 from .plate import MAX_UPLOAD, read_plate
 from .workflow import Workflow
 from .valve_conflict import CONFLICT_ANSWER, is_yamz236_valve_timing_question
 
 
-def fleet_band(session):
+def fleet_band(session, engine=None):
+    if session.get("classification_conflict") or fuel_classification_conflict(engine, session):
+        return "Требует внимания"
     if session["status"] == "normal" and session["signal_quality"] != "bad":
         return "Норма"
     critical = (session["status"] == "anomaly" and session["signal_quality"] == "good"
@@ -75,11 +77,13 @@ class Question(LocalizedTurn):
 
 
 class Confirmation(Turn):
+    model_config = ConfigDict(extra="forbid")
     draft_id: str = Field(min_length=1, max_length=140)
 
 
 class Inspection(Turn):
     damaged_insulator: bool = False
+    urgency: Literal["low", "medium", "high"] | None = None
 
 
 class Room:
@@ -177,11 +181,18 @@ def fleet(request: Request, response: Response):
     vehicles = []
     for v in current.fleet.values():
         latest = max(v["sessions"], key=lambda session: session["checked_at"])
+        sessions = []
+        for session in v["sessions"]:
+            row = {k: session.get(k) for k in keys}
+            row["classification_conflict"] = bool(fuel_classification_conflict(v["engine_model"], session))
+            sessions.append(row)
+        latest_conflict = fuel_classification_conflict(v["engine_model"], latest)
+        latest_for_action = {**latest, "classification_conflict": bool(latest_conflict)}
         vehicles.append({
             "vehicle_id": v["vehicle_id"], "name": v.get("model") or v["make"],
             "engine": v["engine_model"], "garage": v["garage_no"],
-            "band": fleet_band(latest), "next_action": fleet_action(latest),
-            "sessions": [{k: s.get(k) for k in keys} for s in v["sessions"]],
+            "band": fleet_band(latest, v["engine_model"]), "next_action": fleet_action(latest_for_action),
+            "sessions": sessions,
         })
     return vehicles
 
@@ -243,8 +254,22 @@ def diagnose(current, generation):
         engine = current.vehicle["engine_model"]
         evidence = []
         mismatch = incompatibility(engine, result) if result["signal_quality"] != "bad" else None
+        fuel_conflict = fuel_classification_conflict(engine, result) if result["signal_quality"] != "bad" else None
         if result["status"] == "anomaly" and result["signal_quality"]!="bad" and not mismatch:
             evidence = library().diagnostic_evidence(engine,result)
+        if fuel_conflict:
+            # Keep the raw ML response available for audit while the displayed
+            # result carries no anomaly code, title, observation, or procedure.
+            safe_result = {
+                "vehicle_id": result.get("vehicle_id"), "session_id": result.get("session_id"),
+                "status": "classification_conflict", "signal_quality": result.get("signal_quality"),
+                "anomaly_type": None, "anomaly_title": None,
+                "anomaly_score": result.get("anomaly_score"), "confidence": result.get("confidence"),
+                "classification_conflict": True, "classification_conflict_reason": fuel_conflict,
+            }
+            current.diagnostic = safe_result
+            summary = describe(safe_result, [])
+            return {"diagnostic": safe_result, "ml_result": result, "summary": summary}
         current.diagnostic = result
         current.evidence = evidence
         summary = describe(result,evidence)
@@ -264,7 +289,7 @@ def diagnosis(body: LocalizedTurn, request: Request, response: Response):
     return localized_reply({"kind":"diagnosis", **result}, body.language, RUNTIME)
 
 
-def draft(current,generation, damaged_insulator=False):
+def draft(current,generation, damaged_insulator=False, urgency=None):
     with current.lock:
         current.check(generation)
         if not current.diagnostic or not describe(current.diagnostic,current.evidence)["can_draft"]:
@@ -273,7 +298,7 @@ def draft(current,generation, damaged_insulator=False):
         if damaged_insulator and not candidate:
             raise ValueError("Руководство не подтверждает эту замену для выбранной проверки.")
         evidence = current.evidence + candidate if damaged_insulator else current.evidence
-        result = current.flow.draft(generation, current.diagnostic, evidence)
+        result = current.flow.draft(generation, current.diagnostic, evidence, urgency=urgency)
         if candidate and result.get("state") != "sent":
             result["inspection_option"] = {"confirmed": damaged_insulator, "evidence": candidate}
         return result
@@ -281,7 +306,7 @@ def draft(current,generation, damaged_insulator=False):
 
 @app.post("/api/draft")
 def preview(body: Inspection, request: Request, response: Response):
-    return draft(room(request,response),body.generation,body.damaged_insulator)
+    return draft(room(request,response),body.generation,body.damaged_insulator,body.urgency)
 
 
 @app.post("/api/confirm")
@@ -339,12 +364,22 @@ def answer_question(body, current):
         if foreign_engine(engine, body.question):
             return {"text":f"Сейчас выбрана машина с двигателем {engine}. Для вопроса по другой модификации выберите соответствующую машину.", "evidence":[], "mode":"scope"}
         explicit = question_kind(body.question)
-        if explicit == "travel":
-            return TRAVEL_ANSWER
-        if explicit == "diagnose":
-            return {"kind":"diagnosis", **diagnose(current, body.generation)}
         if explicit == "history":
             return history_answer(current)
+        if explicit == "diagnose":
+            return {"kind":"diagnosis", **diagnose(current, body.generation)}
+        if explicit == "travel":
+            return TRAVEL_ANSWER
+        diagnostic = current.diagnostic
+        if not diagnostic:
+            diagnostic = next((row for row in current.vehicle.get("sessions", ())
+                               if row.get("session_id") == current.session_id), {})
+        conflict_reason = (diagnostic.get("classification_conflict_reason")
+                           if diagnostic.get("classification_conflict")
+                           else fuel_classification_conflict(engine, diagnostic))
+        if conflict_reason:
+            return {"text": conflict_reason, "evidence": [], "mode": "classification_conflict",
+                    "classification_conflict": True}
         if is_yamz236_valve_timing_question(engine, body.question):
             conflict_evidence = library().search(engine, body.question, limit=3)
             if conflict_evidence:
@@ -359,7 +394,6 @@ def answer_question(body, current):
         reported_conflict = unresolved_source_conflict(body.question)
         if reported_conflict:
             return reported_conflict
-        diagnostic = current.diagnostic or {}
         context = {"машина":current.vehicle["vehicle_id"], "замер":current.session_id,
                    "статус":diagnostic.get("status"), "признак":diagnostic.get("anomaly_title")}
         prior = current.last_manual

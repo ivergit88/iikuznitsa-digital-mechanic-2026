@@ -95,3 +95,7 @@ main.wrap{padding-bottom:24px}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 #chatLang{max-width:15rem;margin-bottom:.65rem}.chat-actions{display:flex;flex-wrap:wrap;gap:.45rem}.chat-actions button{min-height:44px}#dictate[aria-pressed=true]{border-color:#9d3326;color:#82281e}.turn details{margin:.45rem 0;font-size:.9rem}.turn summary{color:#38536b}
 #prompts{border:0;padding:0;margin:.4rem 0;display:flex;flex-wrap:wrap;gap:.35rem;min-width:0}#prompts button{margin:0;padding:.35rem .6rem;font-size:.84rem;background:#f4f7f9;white-space:normal;text-align:start}
+#draft .draft-urgency{margin:.8rem 0;padding:.65rem .8rem;border-left:3px solid var(--blue);background:#f1f5f8}
+.draft-urgency label{display:block;font-weight:700}
+.draft-urgency select{max-width:19rem}
+.draft-urgency .detail,.draft-urgency .context{margin:.3rem 0 0;padding:0}

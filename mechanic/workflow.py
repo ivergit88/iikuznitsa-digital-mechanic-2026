@@ -80,6 +80,7 @@ class Workflow:
                     state TEXT NOT NULL CHECK(state IN ('draft','revoked','sending','sent','uncertain','rejected')),
                     ticket_id TEXT,
                     error TEXT,
+                    urgency_choice TEXT,
                     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                 );
@@ -87,6 +88,13 @@ class Workflow:
                     ON drafts(vehicle_id, created_at);
                 """
             )
+            # Existing local workspaces may have drafts made before mechanic
+            # urgency choices were persisted. Preserve those drafts as policy
+            # recommendations by adding a nullable source field.
+            with self._transaction(db):
+                draft_columns = {row["name"] for row in db.execute("PRAGMA table_info(drafts)")}
+                if "urgency_choice" not in draft_columns:
+                    db.execute("ALTER TABLE drafts ADD COLUMN urgency_choice TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.db_path, timeout=12, isolation_level=None)
@@ -248,7 +256,14 @@ class Workflow:
             trusted.append(item)
         return trusted
 
-    def _build_payload(self, diagnostic: dict, evidence: list[dict], vehicle_id: str, session_id: str) -> dict:
+    def _build_payload(
+        self,
+        diagnostic: dict,
+        evidence: list[dict],
+        vehicle_id: str,
+        session_id: str,
+        urgency: str | None = None,
+    ) -> dict:
         if diagnostic["status"] != "anomaly" or diagnostic["signal_quality"] == "bad":
             raise ValueError("Для заявки нужна пригодная проверка с отклонением.")
         confidence = diagnostic["confidence"]
@@ -277,26 +292,23 @@ class Workflow:
         conclusion = f"По акустической диагностике выявлено отклонение: {title} ({kind}). Причина требует дефектовки."
         if hypothesis != title:
             conclusion = f"{summary['observation']} Гипотеза: {hypothesis}. Подтвердить при дефектовке."
-        high_risk = kind in {"F02", "F03", "F10"}
-        strong_signal = (
-            diagnostic["signal_quality"] == "good"
-            and diagnostic["anomaly_score"] is not None and diagnostic["anomaly_score"] >= 0.85
-            and confidence >= 0.60
-        )
+        recommended_urgency = self._recommended_urgency(diagnostic)
+        if urgency is not None and (not isinstance(urgency, str) or urgency not in _URGENCIES):
+            raise ValueError("Недопустимый приоритет механика. Выберите низкий, средний или высокий.")
         return {
             "vehicle_id": vehicle_id,
             "session_id": session_id,
             "anomaly_type": kind,
             "conclusion": conclusion,
             # High is restricted to structured high-risk classes with strong, good-quality evidence.
-            "urgency": "high" if high_risk and strong_signal else "medium",
+            "urgency": recommended_urgency if urgency is None else urgency,
             "operations": operations,
             "spare_parts": list(dict.fromkeys(row["part"] for row in scoped if row.get("part"))),
             "references": [{"manual": manual, "pdf_page": page} for manual, page in references],
         }
 
     @staticmethod
-    def _urgency_reason(diagnostic: dict) -> str:
+    def _recommended_urgency(diagnostic: dict) -> str:
         kind = diagnostic["anomaly_type"]
         if (
             kind in {"F02", "F03", "F10"}
@@ -304,10 +316,27 @@ class Workflow:
             and diagnostic["anomaly_score"] is not None and diagnostic["anomaly_score"] >= 0.85
             and diagnostic["confidence"] is not None and diagnostic["confidence"] >= 0.60
         ):
-            return "Высокий приоритет для оценки ОТК: рискованный тип отклонения, хорошая запись и оценки не ниже 0,85/0,60."
-        return "Средний приоритет: подтверждённая работа требует дефектовки; данных для высокого приоритета недостаточно."
+            return "high"
+        return "medium"
 
-    def draft(self, generation: int, diagnostic: dict, evidence: list[dict]) -> dict:
+    @classmethod
+    def _urgency_reason(cls, diagnostic: dict, urgency_choice: str | None = None) -> str:
+        recommended = cls._recommended_urgency(diagnostic)
+        labels = {"low": "низкий", "medium": "средний", "high": "высокий"}
+        genitive_labels = {"low": "низкого", "medium": "среднего", "high": "высокого"}
+        if recommended == "high":
+            detail = "Тип неисправности относится к высокому риску, запись хорошего качества, оценка отклонения не ниже 0,85 и уверенность не ниже 0,60."
+        else:
+            detail = "Для заявки нужна дефектовка, а основания для высокого приоритета по правилам помощника не подтверждены."
+        if urgency_choice is None:
+            return f"Рекомендация помощника - {labels[recommended]} приоритет. {detail}"
+        if urgency_choice == recommended:
+            return f"Механик выбрал {labels[urgency_choice]} приоритет. Это совпадает с рекомендацией помощника. {detail}"
+        return f"Механик изменил рекомендацию помощника с {genitive_labels[recommended]} на {labels[urgency_choice]} приоритет. {detail}"
+
+    def draft(self, generation: int, diagnostic: dict, evidence: list[dict], *, urgency: str | None = None) -> dict:
+        if urgency is not None and (not isinstance(urgency, str) or urgency not in _URGENCIES):
+            raise ValueError("Недопустимый приоритет механика. Выберите низкий, средний или высокий.")
         with self._lock, self._connection() as db:
             with self._transaction(db):
                 vehicle_id, session_id = self._assert_generation(db, generation)
@@ -320,7 +349,8 @@ class Workflow:
                 authoritative = json.loads(row["payload_json"])
                 if diagnostic != authoritative:
                     raise ValueError("Результат диагностики изменился. Получите его заново.")
-                payload = self._build_payload(authoritative, evidence, vehicle_id, session_id)
+                payload = self._build_payload(authoritative, evidence, vehicle_id, session_id, urgency=urgency)
+                recommended_urgency = self._recommended_urgency(authoritative)
                 trusted = self._trusted_evidence(evidence, self._by_id[vehicle_id].get("engine_model"))
                 payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 previous = db.execute(
@@ -331,14 +361,27 @@ class Workflow:
                     if old["state"] in {"sending", "uncertain"}:
                         raise RuntimeError("По этой проверке есть отправка с неизвестным результатом. Новая отправка заблокирована.")
                     if old["state"] == "sent":
+                        old_choice = old["urgency_choice"]
                         return {"draft_id":old["draft_id"], "payload":json.loads(old["payload_json"]),
                                 "state":"sent", "ticket_id":old["ticket_id"],
-                                "urgency_reason":self._urgency_reason(authoritative)}
+                                "recommended_urgency":recommended_urgency,
+                                "urgency_reason":self._urgency_reason(authoritative, old_choice)}
                     if old["payload_json"] == payload_json:
                         if old["state"] == "rejected":
                             raise RuntimeError("ТОиР уже отклонила такую заявку. Повторная отправка заблокирована.")
                         if old["state"] == "draft" and old["generation"] == generation:
-                            return {"draft_id": old["draft_id"], "payload": payload, "urgency_reason": self._urgency_reason(authoritative)}
+                            stored_choice = old["urgency_choice"]
+                            if urgency is not None and stored_choice is None:
+                                db.execute("UPDATE drafts SET urgency_choice=? WHERE draft_id=?", (urgency, old["draft_id"]))
+                                stored_choice = urgency
+                            elif urgency is not None:
+                                stored_choice = urgency
+                            return {
+                                "draft_id": old["draft_id"],
+                                "payload": payload,
+                                "recommended_urgency": recommended_urgency,
+                                "urgency_reason": self._urgency_reason(authoritative, stored_choice),
+                            }
                 # A changed payload creates a newly confirmable immutable version;
                 # any still-actionable prior version must become unusable first.
                 db.execute(
@@ -349,10 +392,15 @@ class Workflow:
                 diagnostic_json = json.dumps(authoritative, ensure_ascii=False, separators=(",", ":"))
                 evidence_json = json.dumps(trusted, ensure_ascii=False, separators=(",", ":"))
                 db.execute(
-                    "INSERT INTO drafts(draft_id,generation,vehicle_id,session_id,diagnosis_json,evidence_json,payload_json,state) VALUES(?,?,?,?,?,?,?,'draft')",
-                    (draft_id, generation, vehicle_id, session_id, diagnostic_json, evidence_json, payload_json),
+                    "INSERT INTO drafts(draft_id,generation,vehicle_id,session_id,diagnosis_json,evidence_json,payload_json,state,urgency_choice) VALUES(?,?,?,?,?,?,?,'draft',?)",
+                    (draft_id, generation, vehicle_id, session_id, diagnostic_json, evidence_json, payload_json, urgency),
                 )
-                return {"draft_id": draft_id, "payload": payload, "urgency_reason": self._urgency_reason(authoritative)}
+                return {
+                    "draft_id": draft_id,
+                    "payload": payload,
+                    "recommended_urgency": recommended_urgency,
+                    "urgency_reason": self._urgency_reason(authoritative, urgency),
+                }
 
     def _validated_stored_draft(self, db: sqlite3.Connection, draft_id: str, generation: int) -> sqlite3.Row:
         row = db.execute("SELECT * FROM drafts WHERE draft_id=?", (draft_id,)).fetchone()
@@ -368,7 +416,8 @@ class Workflow:
             evidence = json.loads(row["evidence_json"])
             payload = json.loads(row["payload_json"])
             checked = self._assert_diagnostic(diagnostic, row["vehicle_id"], row["session_id"])
-            rebuilt = self._build_payload(checked, evidence, row["vehicle_id"], row["session_id"])
+            urgency_choice = row["urgency_choice"]
+            rebuilt = self._build_payload(checked, evidence, row["vehicle_id"], row["session_id"], urgency=urgency_choice)
         except (KeyError, TypeError, json.JSONDecodeError) as exc:
             raise ValueError("Состав черновика повреждён. Подготовьте заявку заново.") from exc
         if payload != rebuilt:

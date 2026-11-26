@@ -5,6 +5,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from .compatibility import fuel_classification_conflict
+
 
 _CODE = re.compile(r"^F(?:0[1-9]|1[0-4])$")
 _CONFIDENCE_FLOOR = 0.50
@@ -19,6 +21,7 @@ _COPY = {
         "normal": "норма",
         "anomaly": "отклонение",
         "failed": "сбой записи",
+        "classification_conflict": "Класс ML не подтверждён карточкой двигателя; повторите замер или передайте машину на осмотр",
         "quality_warning": "помехи",
         "quality_bad": "непригодная запись",
         "repeat": "Повторные отклонения",
@@ -40,6 +43,7 @@ _COPY = {
         "normal": "me'yor",
         "anomaly": "og'ish",
         "failed": "yozuv xatosi",
+        "classification_conflict": "ML tasnifi dvigatel kartasida tasdiqlanmadi; o'lchovni takrorlang yoki mutaxassisga ko'rsating",
         "quality_warning": "shovqin bor",
         "quality_bad": "yaroqsiz yozuv",
         "repeat": "Takrorlangan og'ishlar",
@@ -61,6 +65,7 @@ _COPY = {
         "normal": "सामान्य",
         "anomaly": "विचलन",
         "failed": "रिकॉर्डिंग विफल",
+        "classification_conflict": "इंजन कार्ड ML वर्गीकरण की पुष्टि नहीं करता; माप दोहराएँ या विशेषज्ञ से निरीक्षण कराएँ",
         "quality_warning": "रिकॉर्डिंग में शोर",
         "quality_bad": "अमान्य रिकॉर्डिंग",
         "repeat": "दोहराए गए विचलन",
@@ -98,7 +103,8 @@ def _score(value: Any) -> str | None:
 def _usable_anomaly(row: dict[str, Any]) -> bool:
     confidence = row.get("confidence")
     return (
-        row.get("status") == "anomaly"
+        not row.get("classification_conflict")
+        and row.get("status") == "anomaly"
         and row.get("signal_quality") in {"good", "warning"}
         and isinstance(row.get("anomaly_type"), str)
         and bool(_CODE.fullmatch(row["anomaly_type"]))
@@ -109,6 +115,8 @@ def _usable_anomaly(row: dict[str, Any]) -> bool:
 
 
 def _session_label(row: dict[str, Any], words: dict[str, str]) -> str:
+    if row.get("classification_conflict"):
+        return words["classification_conflict"]
     status = row.get("status")
     if status == "anomaly":
         code = row.get("anomaly_type")
@@ -191,6 +199,13 @@ def build_history_answer(
     sessions = vehicle.get("sessions") if isinstance(vehicle, dict) else None
     if not isinstance(sessions, list):
         raise ValueError("У выбранной машины нет истории проверок.")
+    engine = vehicle.get("engine_model")
+    sessions = [
+        {**row, "classification_conflict": bool(
+            row.get("classification_conflict") or fuel_classification_conflict(engine, row)
+        )}
+        for row in sessions
+    ]
     ordered = sorted(sessions, key=_date_key)
     end = next((index for index, row in enumerate(ordered)
                 if row.get("session_id") == selected_session_id), None)

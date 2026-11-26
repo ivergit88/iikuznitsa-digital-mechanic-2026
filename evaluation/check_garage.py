@@ -22,12 +22,20 @@ def check(base_url, data_file):
                 selected.raise_for_status()
                 response = client.post("/api/diagnose", json={"generation":selected.json()["generation"]})
                 response.raise_for_status()
-                actual, summary = response.json()["diagnostic"], response.json()["summary"]
+                result = response.json()
+                actual, summary = result.get("ml_result", result["diagnostic"]), result["summary"]
                 assert actual["vehicle_id"] == car["vehicle_id"]
                 for field in ("session_id","status","signal_quality","anomaly_type","confidence","anomaly_score"):
                     assert actual[field] == expected[field], (car["vehicle_id"], expected["session_id"], field)
                 evidence = summary["evidence"]
                 assert all(car["engine_model"] in source["engines"] for source in evidence)
+                if expected["session_id"] == "S-0132" and car["vehicle_id"] == "Y652CK98":
+                    assert summary.get("classification_conflict"), (car["vehicle_id"], expected["session_id"])
+                    assert not summary["hypothesis"] and not evidence and not summary["can_draft"]
+                    assert "повтор" in summary["next_step"].casefold()
+                if summary.get("classification_conflict"):
+                    counts["classification_conflicts"] += 1
+                    assert not summary["can_draft"] and not summary.get("procedure")
                 if summary["can_draft"]:
                     assert expected["status"] == "anomaly" and expected["signal_quality"] != "bad"
                     assert any(item.get("operation") for item in evidence)
