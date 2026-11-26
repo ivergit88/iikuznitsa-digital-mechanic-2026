@@ -101,6 +101,78 @@ def test_search_is_scoped_to_exact_engine_and_abstains_on_no_match(manual_source
     assert manuals.search("ЯМЗ-236М2", "впрыск", limit=0) == []
 
 
+def test_yamz236_valve_timing_returns_both_verified_manual_wordings(manual_sources, tmp_path, monkeypatch):
+    from mechanic import inspections
+
+    re_path = manual_sources / YAMZ236_RE
+    rk_path = manual_sources / YAMZ236_RK
+    make_pdf(re_path, {
+        31: "Регулировка клапанного механизма. Тепловой зазор в клапанном механизме. Тепловые зазоры регулировать на холодном двигателе "
+            "или менее чем через 15 минут после его остановки.",
+        172: "Конец руководства",
+    })
+    make_pdf(rk_path, {
+        269: "6.4.1 Проверить и подрегулировать тепловые зазоры клапанного механизма, "
+             "но не ранее, чем через 15 мин после остановки двигателя.",
+        276: "6.5.4 Проверить угол опережения впрыска топлива и зазоры в клапанном механизме. "
+             "Проверку регулировки зазоров производить на холодном двигателе или не ранее, "
+             "чем через 15 минут после его остановки.",
+        287: "Конец руководства по ремонту",
+    })
+    from mechanic import valve_conflict
+    monkeypatch.setitem(valve_conflict._HASHES, YAMZ236_RE, hashlib.sha256(re_path.read_bytes()).hexdigest())
+    monkeypatch.setitem(valve_conflict._HASHES, YAMZ236_RK, hashlib.sha256(rk_path.read_bytes()).hexdigest())
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", "Можно регулировать клапанные зазоры спустя 15 минут после остановки?")
+
+    assert [(row["manual"], row["pdf_page"]) for row in hits] == [
+        ("236-3902150-Б РЭ (2010, 172 стр.)", 31),
+        ("236.01.01 РК (2014, 287 стр.)", 269),
+        ("236.01.01 РК (2014, 287 стр.)", 276),
+    ]
+    assert "менее чем через 15 минут" in hits[0]["quote"]
+    assert "не ранее" in hits[1]["quote"] and "15 мин" in hits[1]["quote"]
+    assert "не ранее" in hits[2]["quote"] and "15 минут" in hits[2]["quote"]
+    assert all(row.get("source_conflict") for row in hits)
+    assert "только на холодном двигателе" in hits[0]["operation"].casefold()
+    assert "15 минут само по себе недостаточно" in hits[0]["operation"]
+    assert "противоречат" in hits[0]["conflict_note"]
+
+
+def test_yamz236_valve_conflict_fails_closed_for_unverified_manuals(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", "Как проверить регулировку теплового зазора клапанов?")
+
+    assert hits == []
+
+
+@pytest.mark.parametrize("query", [
+    "Как проверить зазор между поршнем и цилиндром?",
+    "Как проверить редукционный клапан масляного насоса?",
+    "Какое давление открытия клапана?",
+    "Какой размер зазора клапанов ЯМЗ-236М2?",
+])
+def test_yamz236_valve_conflict_does_not_capture_other_components(manual_sources, tmp_path, query):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", query)
+
+    assert all(row.get("source_conflict") is not True for row in hits)
+
+
+def test_unrecognized_engine_conflict_claim_abstains_without_citing_a_winner():
+    from mechanic.dialogue import unresolved_source_conflict
+
+    reply = unresolved_source_conflict("В руководствах ЯМЗ-536 противоречие по клапанным зазорам, какое соблюдать?")
+
+    assert reply["evidence"] == []
+    assert reply["mode"] == "unresolved_conflict"
+    assert "уточните точную модификацию" in reply["text"].casefold()
+    assert "специалист" in reply["text"].casefold()
+
+
 @pytest.mark.parametrize("query", [
     "В гараже при стуке двигателя ищу причину раннего впрыска топлива",
     "Где проверить подачу топлива при раннем впрыскивании двигателя?",

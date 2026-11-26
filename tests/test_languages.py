@@ -34,6 +34,28 @@ def test_russian_path_does_not_use_translation(monkeypatch, tmp_path):
     assert languages.localized_reply(answer, "ru", tmp_path) == answer
 
 
+@pytest.mark.parametrize("language,question", [
+    ("uz", "Dvigatel to'xtagandan 15 minut o'tib klapan tirqishlarini sozlash mumkinmi?"),
+    ("hi", "इंजन बंद होने के 15 मिनट बाद वाल्व क्लीयरेंस समायोजित कर सकते हैं?"),
+])
+def test_translated_yamz236_valve_question_uses_curated_conflict(language, question, tmp_path):
+    assert languages.russian_question(question, language, tmp_path) == (
+        "Можно регулировать клапанные зазоры спустя 15 минут после остановки?"
+    )
+
+
+def test_unresolved_conflict_warning_is_localized_and_preserves_abstention(tmp_path):
+    reply = languages.localized_reply({
+        "text": "Инструкции противоречат друг другу. Уточните точную модификацию и сверьтесь со специалистом.",
+        "evidence": [], "mode": "unresolved_conflict", "source_conflict": True,
+    }, "hi", tmp_path)
+
+    assert reply["original_text"].startswith("Инструкции противоречат")
+    assert reply["evidence"] == []
+    assert reply["mode"] == "unresolved_conflict"
+    assert reply["source_conflict"] is True
+
+
 def test_technical_answer_never_displays_a_generated_instruction(monkeypatch, tmp_path):
     monkeypatch.setattr(languages, "_translate", lambda *args: "गाड़ी चलाकर ले जाएँ।")
     item = {"text":"Проверьте узел по руководству.", "evidence":[{"pdf_page":11}], "mode":"model"}

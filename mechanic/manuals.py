@@ -426,6 +426,11 @@ class Manuals:
         if limit <= 0:
             return []
         limit = min(limit, 20)
+        from .valve_conflict import is_yamz236_valve_timing_question, verified_yamz236_conflict
+        if is_yamz236_valve_timing_question(engine, query):
+            # Do not fall through to a single FTS hit if the two known originals
+            # are missing, altered, or no longer contain both wordings.
+            return verified_yamz236_conflict(self._paths)[:limit]
         from .torque import bearing_cap_answer, is_bearing_cap_torque_question
         if is_bearing_cap_torque_question(query):
             answer = bearing_cap_answer(engine, query, self.materials_dir)

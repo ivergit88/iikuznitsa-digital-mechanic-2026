@@ -16,6 +16,8 @@ PHRASES = (
     ("Покажи историю проверок", "Tekshiruvlar tarixini ko'rsating", "पिछली जाँच दिखाएँ"),
     ("Как проверить угол опережения впрыска топлива?", "Yoqilg'i purkashning ilgarilash burchagini qanday tekshirish kerak?", "ईंधन इंजेक्शन का अग्रिम कोण कैसे जाँचें?"),
     ("Как проверить угол опережения впрыска топлива?", "Purkash burchagini qanday tekshiraman?", "इंजेक्शन टाइमिंग कैसे जाँचें?"),
+    ("Можно регулировать клапанные зазоры спустя 15 минут после остановки?", "Dvigatel to'xtagandan 15 minut o'tib klapan tirqishlarini sozlash mumkinmi?", "इंजन बंद होने के 15 मिनट बाद वाल्व क्लीयरेंस समायोजित कर सकते हैं?"),
+    ("В руководствах ЯМЗ-236 противоречие по регулировке клапанных зазоров после остановки: можно спустя 15 минут?", "YAMZ-236 qo'llanmalarida dvigatel to'xtagandan 15 minut o'tib klapan tirqishlarini sozlash bo'yicha tafovut bormi?", "ЯМЗ-236 की पुस्तिकाओं में इंजन बंद होने के 15 मिनट बाद वाल्व क्लीयरेंस समायोजन पर विरोध है क्या?"),
     ("Какой номинальный установочный угол опережения впрыска?", "Purkashning nominal ilgarilash burchagi qancha?", "इंजेक्शन का नाममात्र अग्रिम कोण कितना है?"),
     ("Какой момент затяжки крышек коренных подшипников?", "O'zak podshipnik qopqoqlarining tortish momenti qancha?", "मुख्य बेयरिंग कैप का कसाव टॉर्क कितना है?"),
     ("Сравни с предыдущей проверкой", "Oldingi o'lchov bilan solishtiring", "क्या पिछले माप से कोई बदलाव हुआ है?"),
@@ -38,6 +40,14 @@ TEXT = {
     "unavailable": ("Model hozir javob bera olmaydi. Savolni qayta yuboring.", "मॉडल अभी उत्तर नहीं दे सका। सवाल दोबारा भेजें।"),
     "ocr_navigation": ("Chizmada o'xshash belgi topildi. Asl sahifada detal belgisi va dvigatel turini tekshiring.", "चित्र में मिलता-जुलता संकेत मिला। मूल पृष्ठ पर पुर्जे और इंजन का प्रकार जाँचें।"),
     "page_review": ("Qiymatni asl jadvaldagi qator, o'lchov birligi va shartlar bilan tekshiring.", "मूल तालिका में पंक्ति, इकाई और शर्तें देखकर मान की पुष्टि करें।"),
+    "source_conflict": (
+        "РЭ va РК dagi klapan tirqishlarini rostlash vaqti haqidagi ko'rsatmalar bir-biriga zid. Ushbu namoyishda faqat sovuq dvigatelda rostlang; 15 daqiqa kutishning o'zi yetarli emas. Aniq modifikatsiya bo'yicha mutaxassis yoki ishlab chiqaruvchidan aniqlashtiring.",
+        "РЭ और РК में वाल्व क्लीयरेंस समायोजन के समय के निर्देश परस्पर विरोधी हैं। इस डेमो में केवल ठंडे इंजन पर समायोजित करें; केवल 15 मिनट प्रतीक्षा करना पर्याप्त नहीं है। सटीक संशोधन के लिए विशेषज्ञ या निर्माता से पुष्टि करें।",
+    ),
+    "unresolved_conflict": (
+        "Qo'llanmalar orasidagi tafovutni xabar qildingiz. Aniq modifikatsiya va asl sahifalarni tekshirmasdan qoida tanlay olmayman. Dvigatelning aniq modelini va sahifa raqamlarini yuboring; mutaxassis yoki ishlab chiqaruvchidan aniqlashtiring.",
+        "आपने पुस्तिकाओं में मतभेद बताया है। सटीक इंजन संशोधन और मूल पृष्ठ जाँचे बिना मैं कोई नियम नहीं चुन सकता। इंजन का पूरा मॉडल और पृष्ठ संख्या बताएँ; विशेषज्ञ या निर्माता से पुष्टि करें।",
+    ),
     "injection_marks": ("Ventilyator yuritmasi tomonidan qaraganda tirsakli valni soat yo'nalishida aylantiring. Shkivdagi belgini shu dvigatelning o'rnatish burchagiga mos ko'rsatkich belgisi bilan bir chiziqqa keltiring. Maxovik karteridagi belgilardan ham foydalanish mumkin. Bu sahifalarda burchakning sonli joiz og'ishi ko'rsatilmagan.",
                         "पंखे की ड्राइव की ओर से देखते हुए क्रैंकशाफ्ट को घड़ी की दिशा में घुमाएँ। पुली का निशान सूचक पर इस इंजन के निर्धारित कोण वाले निशान से मिलाएँ। फ़्लाईव्हील हाउसिंग के निशान भी इस्तेमाल किए जा सकते हैं। इन पृष्ठों पर कोण की अनुमत त्रुटि का संख्यात्मक मान नहीं दिया गया है।"),
     "angle_nominal": ("ЯМЗ-236М2 uchun yonilg'i purkashning nominal ilgarilash burchagi 15°.", "ЯМЗ-236М2 के लिए ईंधन इंजेक्शन का नाममात्र अग्रिम कोण 15° है।"),
@@ -111,7 +121,7 @@ def localized_reply(reply, language, runtime):
     mode = reply.get("mode")
     if mode == "busy":
         mode = "unavailable"
-    if mode in {"guard","scope","unavailable","page_review","ocr_navigation"}:
+    if mode in {"guard","scope","unavailable","page_review","ocr_navigation","source_conflict","unresolved_conflict"}:
         key = mode
     elif not reply.get("evidence"):
         key = "missing"

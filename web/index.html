@@ -7,25 +7,20 @@
 <link rel="stylesheet" href="/assets/style.css"><script src="/assets/fleet-search.js" defer></script><script src="/assets/chat-input.js" defer></script><script src="/assets/app.js" defer></script>
 </head>
 <body>
-<header class="mast"><div class="wrap top"><div class="brand"><span aria-hidden="true" class="mark">М</span><span>Цифровой механик</span></div><span class="partner">НейроДВС</span></div></header>
+<header class="mast"><div class="wrap top"><div class="brand"><span aria-hidden="true" class="mark"><i></i><i></i><i></i><i></i></span><span>Цифровой механик</span></div><nav aria-label="Рабочие места"><button id="worktab" aria-current="page">Рабочее место</button><button id="fleettab">Главный механик</button></nav><span class="partner">НейроДВС</span></div></header>
 <main class="wrap">
-<nav aria-label="Рабочие места"><button id="worktab" aria-current="page">Рабочее место</button><button id="fleettab">Главный механик</button></nav>
 <div id="work">
-<section class="selection"><h1>Диагностика двигателя</h1><div class="choose">
-<label>Найти машину<input id="vehicleSearch" type="search" autocomplete="off" aria-controls="vehicle" placeholder="Номер, модель или двигатель"></label>
+<section class="selection"><div class="work-heading"><h1>Диагностика двигателя</h1><div class="lookup-actions"><button type="button" id="findVehicle" aria-haspopup="dialog" disabled>Найти машину</button><button type="button" id="findPhoto" aria-haspopup="dialog" disabled>По фото номера</button></div></div><div class="choose">
 <label>Машина<select id="vehicle" aria-label="Машина"></select></label>
 <label>Акустическая проверка<select id="session" aria-label="Акустическая проверка"></select></label>
 <button id="diagnose" class="primary" disabled>Получить диагностику</button></div>
-<p id="vehicleCount" class="picker-note" aria-live="polite"></p>
-<details id="plateLookup" class="plate-lookup"><summary>Выбрать машину по фото номера (необязательно)</summary><p class="detail">Фото помогает найти карточку. Перед сменой машины проверьте и подтвердите предложенный вариант.</p><div class="plate-form"><label for="platePhoto">Фото номера<input id="platePhoto" type="file" accept="image/jpeg,image/png"></label><button id="readPlate" type="button" disabled>Распознать номер</button></div><fieldset id="plateCandidates" hidden><legend>Предложенная машина</legend><div id="plateList"></div><button id="confirmPlate" type="button" disabled>Подтвердить машину</button></fieldset></details><p id="plateState" class="picker-note" role="status" aria-live="polite"></p>
-<div id="context" class="context"></div></section>
+<div class="selection-foot"><p id="context" class="context"></p><button type="button" id="historyShortcut" disabled>История машины</button></div></section>
 <div id="message" role="status" aria-live="polite"></div>
 <div class="workgrid"><section class="result" tabindex="-1" aria-labelledby="resultTitle">
-<h2 id="resultTitle">Заключение</h2><div id="verdict" aria-live="polite" aria-atomic="true"><p class="empty">Выберите проверку и получите результат акустической диагностики.</p></div>
+<div class="result-heading"><h2 id="resultTitle">Заключение</h2><button type="button" id="askShortcut">Спросить по замеру</button></div><div id="verdict" aria-live="polite" aria-atomic="true"><p class="empty">Выберите проверку и получите результат акустической диагностики.</p></div>
 <div id="draft" tabindex="-1"></div></section>
-<section class="chat"><h2>Диалог с механиком</h2><div id="conversation" role="log" aria-live="polite"></div>
+<section class="chat" aria-labelledby="chatTitle"><div class="chat-heading"><h2 id="chatTitle">Помощник механика</h2><label for="chatLang" class="sr-only">Язык диалога / Til / भाषा</label><select id="chatLang"><option value="ru">Русский</option><option value="uz" lang="uz">O'zbekcha</option><option value="hi" lang="hi">हिन्दी</option></select></div><div id="conversation" role="log" aria-live="polite"></div>
 <form id="askform">
-<label for="chatLang">Язык диалога / Til / भाषा</label><select id="chatLang"><option value="ru">Русский</option><option value="uz" lang="uz">O'zbekcha</option><option value="hi" lang="hi">हिन्दी</option></select>
 <label id="questionLabel" for="question">Вопрос по руководству</label><textarea id="question" rows="2" maxlength="500" placeholder="Например, как проверить угол опережения впрыска?"></textarea>
 <div class="chat-actions"><button id="ask" disabled>Задать вопрос</button><button type="button" id="dictate" aria-pressed="false" disabled>Продиктовать</button></div>
 <p id="voiceState" class="picker-note" role="status"></p>
@@ -35,5 +30,10 @@
 </div>
 <section id="fleetview" hidden><h1>Состояние парка</h1><p>Последняя акустическая проверка каждой машины. Решение о выпуске принимает ОТК.</p><div id="fleetstats" class="filter"></div><label class="fleet-search" for="fleetSearch">Найти машину<input id="fleetSearch" type="search" autocomplete="off" placeholder="Номер, модель или двигатель"></label><p id="fleetCount" class="picker-note" aria-live="polite"></p><div id="fleetlist"></div></section>
 </main>
+<dialog id="vehiclePicker" aria-labelledby="pickerTitle">
+<header><h2 id="pickerTitle">Найти машину</h2><button type="button" id="closePicker">Закрыть</button></header>
+<div class="picker-body"><label for="vehicleSearch">Номер, модель или двигатель</label><input id="vehicleSearch" type="search" autocomplete="off" placeholder="Например, М333УК47" aria-controls="vehicleHits">
+<p id="vehicleCount" class="picker-note" role="status"></p><div id="vehicleHits"></div>
+<details id="plateLookup" class="plate-lookup"><summary>Распознать по фото номера</summary><div class="plate-form"><label for="platePhoto">Фото номера<input id="platePhoto" type="file" accept="image/jpeg,image/png"></label><button id="readPlate" type="button" disabled>Распознать номер</button></div><fieldset id="plateCandidates" hidden><legend>Предложенная машина</legend><div id="plateList"></div><button id="confirmPlate" type="button" disabled>Подтвердить машину</button></fieldset></details><p id="plateState" class="picker-note" role="status"></p></div></dialog>
 <dialog id="source"><header><div id="sourceTitle"></div><button id="closeSource">Закрыть</button></header><div class="source-tools" role="group" aria-label="Масштаб страницы"><button id="zoomOut" type="button" aria-label="Уменьшить страницу">−</button><button id="zoomReset" type="button">Вписать</button><button id="zoomIn" type="button" aria-label="Увеличить страницу">+</button><span id="zoomLabel" aria-live="polite">100%</span></div><div id="sourceStage" tabindex="0" aria-label="Страница руководства, прокручиваемая по горизонтали и вертикали"><div id="sourceCanvas"><img id="sourceImg" alt="Изображение физической страницы руководства"></div></div><footer><a id="pdfLink" target="_blank" rel="noopener">Открыть оригинал PDF</a></footer></dialog>
 </body></html>

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import httpx
+from .valve_conflict import unresolved_source_conflict
 
 LOG = logging.getLogger(__name__)
 MODEL_SLOT = threading.BoundedSemaphore(1)
@@ -41,7 +42,22 @@ def foreign_engine(engine, question):
             return True
     named = re.findall(r"(?i)\b(?:[яз]мз|ямз|змз)[\s-]*(\d{3,5}(?:[.,]\d{1,3})?(?:[мm]\d+)?)", question)
     variant = compact(engine)[3:]
-    return any(compact(number) != variant for number in named)
+    return any(compact(number) != variant
+               and not (engine == "ЯМЗ-236М2" and compact(number) == "236")
+               for number in named)
+
+
+def weak_confidence(measurement):
+    confidence = measurement.get("confidence")
+    return confidence is None or confidence < 0.50
+
+
+def fleet_action(measurement):
+    if measurement["status"] == "check_failed" or measurement["signal_quality"] == "bad":
+        return "Повторить замер"
+    if measurement["status"] == "normal":
+        return "Плановое наблюдение"
+    return "Повторить замер" if weak_confidence(measurement) else "Разобрать отклонение"
 
 
 def describe(diagnostic, evidence):
@@ -57,9 +73,8 @@ def describe(diagnostic, evidence):
                     observation="Акустическая проверка завершена.", tone="normal")
     if status != "anomaly":
         raise ValueError("Неизвестный статус проверки.")
-    confidence = diagnostic.get("confidence")
     noisy = quality == "warning"
-    weak = confidence is None or confidence < 0.50
+    weak = weak_confidence(diagnostic)
     works = [e["operation"] for e in evidence if e.get("operation")]
     hypothesis = diagnostic.get("anomaly_title") or "Требуется проверка узла"
     if diagnostic.get("anomaly_type") == "F08" and any("ранн" in e["quote"].lower() for e in evidence):

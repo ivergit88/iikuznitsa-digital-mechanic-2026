@@ -18,12 +18,13 @@ from pydantic import BaseModel, Field
 import pymupdf
 from starlette.concurrency import run_in_threadpool
 
-from .dialogue import context_passages, describe, foreign_engine, plan_turn, question_kind, requires_table_check
+from .dialogue import context_passages, describe, fleet_action, foreign_engine, plan_turn, question_kind, requires_table_check, unresolved_source_conflict
 from .manuals import Manuals
 from .languages import localized_reply, russian_question
 from .compatibility import incompatibility
 from .plate import MAX_UPLOAD, read_plate
 from .workflow import Workflow
+from .valve_conflict import CONFLICT_ANSWER, is_yamz236_valve_timing_question
 
 
 def fleet_band(session):
@@ -173,9 +174,16 @@ async def service_error(request, exc):
 def fleet(request: Request, response: Response):
     current = room(request,response)
     keys = ("session_id","checked_at","status","signal_quality","anomaly_score")
-    return [{"vehicle_id":v["vehicle_id"], "name":v.get("model") or v["make"], "engine":v["engine_model"], "garage":v["garage_no"],
-             "band":fleet_band(max(v["sessions"], key=lambda s:s["checked_at"])),
-             "sessions":[{k:s.get(k) for k in keys} for s in v["sessions"]]} for v in current.fleet.values()]
+    vehicles = []
+    for v in current.fleet.values():
+        latest = max(v["sessions"], key=lambda session: session["checked_at"])
+        vehicles.append({
+            "vehicle_id": v["vehicle_id"], "name": v.get("model") or v["make"],
+            "engine": v["engine_model"], "garage": v["garage_no"],
+            "band": fleet_band(latest), "next_action": fleet_action(latest),
+            "sessions": [{k: s.get(k) for k in keys} for s in v["sessions"]],
+        })
+    return vehicles
 
 
 @app.get("/api/receipts")
@@ -337,6 +345,20 @@ def answer_question(body, current):
             return {"kind":"diagnosis", **diagnose(current, body.generation)}
         if explicit == "history":
             return history_answer(current)
+        if is_yamz236_valve_timing_question(engine, body.question):
+            conflict_evidence = library().search(engine, body.question, limit=3)
+            if conflict_evidence:
+                current.last_manual = {"question":body.question}
+                return {"text":CONFLICT_ANSWER, "evidence":conflict_evidence,
+                        "mode":"source_conflict", "source_conflict":True}
+            return unresolved_source_conflict(body.question) or {
+                "text":"Страницы, подтверждающие обе формулировки, сейчас не прошли проверку. "
+                       "Не применяйте правило по ожиданию 15 минут без уточнения у специалиста или изготовителя.",
+                "evidence":[], "mode":"unresolved_conflict",
+            }
+        reported_conflict = unresolved_source_conflict(body.question)
+        if reported_conflict:
+            return reported_conflict
         diagnostic = current.diagnostic or {}
         context = {"машина":current.vehicle["vehicle_id"], "замер":current.session_id,
                    "статус":diagnostic.get("status"), "признак":diagnostic.get("anomaly_title")}

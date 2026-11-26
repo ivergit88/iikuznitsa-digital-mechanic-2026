@@ -20,13 +20,15 @@ function message(text="", error=false) {
 }
 function controls() {
   $("diagnose").disabled = busy || generation == null;
+  $("askShortcut").disabled = busy || generation == null;
   chatInput.update(busy || generation == null);
   document.querySelectorAll("button.action-btn").forEach(b=>b.disabled=busy);
 }
 function focusResult(node) {
   if (!node) return;
   node.focus({preventScroll:true});
-  if (matchMedia("(max-width: 760px)").matches) {
+  const top = node.getBoundingClientRect().top;
+  if (matchMedia("(max-width: 760px)").matches || top < 0 || top > innerHeight * .72) {
     const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
     node.scrollIntoView({block:"start",behavior});
   }
@@ -61,22 +63,49 @@ async function changePair() {
 function setVehicle() {
   selected = fleet.find(v=>v.vehicle_id===$("vehicle").value);
   if (!selected) return Promise.resolve();
-  const ordered = [...selected.sessions].sort((a,b)=>a.checked_at.localeCompare(b.checked_at));
+  const ordered = [...selected.sessions].sort((a,b)=>b.checked_at.localeCompare(a.checked_at));
   $("session").replaceChildren(...ordered.map(s=>option(date(s.checked_at)+" · "+s.session_id,s.session_id)));
-  $("session").value = ordered.at(-1).session_id;
-  $("context").textContent = selected.engine+" · "+selected.name+" · "+selected.garage;
+  $("context").textContent = [selected.name,selected.engine,selected.garage].filter(Boolean).join(" · ");
   return changePair();
 }
 function filterVehicles() {
   const query=$("vehicleSearch").value.trim().toLocaleLowerCase("ru-RU");
-  const currentId=$("vehicle").value;
   const matches=fleet.filter(v=>matchesVehicle(v,query));
-  const current=fleet.find(v=>v.vehicle_id===currentId);
-  const visible=current && !matches.some(v=>v.vehicle_id===currentId)?[current,...matches]:matches;
-  $("vehicle").replaceChildren(...visible.map(v=>option(v.vehicle_id+" · "+v.name+" · "+v.engine,v.vehicle_id)));
-  if(current && visible.some(v=>v.vehicle_id===currentId)) $("vehicle").value=currentId;
-  $("vehicleCount").textContent=query?`Найдено машин: ${matches.length} из ${fleet.length}`:`В парке ${fleet.length} машин. Ищите по номеру, модели или двигателю.`;
+  const hits=$("vehicleHits");
+  hits.replaceChildren();
+  if(!query){$("vehicleCount").textContent=`В парке ${fleet.length} машин.`;return;}
+  $("vehicleCount").textContent=matches.length?`Найдено машин: ${matches.length}`:"Совпадений нет. Попробуйте часть номера или название модели.";
+  for(const v of matches){
+    const row=button("",()=>chooseVehicle(v.vehicle_id),"vehicle-hit");
+    row.append(el("strong",v.vehicle_id),el("span",v.name+" · "+v.engine));
+    hits.append(row);
+  }
 }
+function chooseVehicle(id) {
+  $("vehicle").value=id;
+  $("vehiclePicker").close();
+  return setVehicle();
+}
+function openPicker(photo) {
+  $("vehicleSearch").value="";filterVehicles();
+  $("plateLookup").open=photo;
+  $("vehiclePicker").showModal();
+  $(photo?"platePhoto":"vehicleSearch").focus();
+}
+$("findVehicle").onclick=()=>openPicker(false);
+$("findPhoto").onclick=()=>openPicker(true);
+$("closePicker").onclick=()=>$("vehiclePicker").close();
+$("vehiclePicker").onclose=()=>{
+  photoRevision++;
+  plateInput.value="";$("plateList").replaceChildren();
+  $("plateState").textContent="";$("plateCandidates").hidden=true;
+  $("readPlate").disabled=$("confirmPlate").disabled=true;
+};
+$("historyShortcut").onclick=()=>{
+  const history=document.querySelector(".history");
+  history.open=true;focusResult(history.querySelector("summary"));
+};
+$("askShortcut").onclick=()=>focusResult($("question"));
 const plateInput=$("platePhoto");
 let photoRevision=0;
 plateInput.onchange=()=>{
@@ -138,12 +167,7 @@ $("readPlate").onclick=async()=>{
 };
 $("confirmPlate").onclick=async()=>{
   const chosen=document.querySelector('input[name="plate-choice"]:checked');if(!chosen)return;
-  $("vehicleSearch").value="";filterVehicles();$("vehicle").value=chosen.value;
-  const vehicle=fleet.find(v=>v.vehicle_id===chosen.value);
-  $("plateState").textContent=`Подтверждена машина ${vehicle.vehicle_id} · ${vehicle.name} · ${vehicle.engine}.`;
-  $("plateLookup").open=false;
-  $("plateCandidates").hidden=true;
-  await setVehicle();
+  await chooseVehicle(chosen.value);
 };
 async function run(action, progress) {
   if (busy || generation == null) return;
@@ -218,13 +242,15 @@ function showDiagnosis(response) {
   if(s.hypothesis) box.append(el("h3",s.hypothesis,"headline"));
   if(s.observation) box.append(el("p",s.observation,"detail"));
   const evidence=s.evidence||[];
+  const conflicting=evidence.filter(item=>item.source_conflict);
+  const note=conflicting.find(item=>item.conflict_note)?.conflict_note;
   const basis=evidence.find(e=>!e.specification && e.pdf_page===53) || evidence.find(e=>!e.specification);
   const workEvidence=s.procedure || evidence.find(e=>e.operation) || null;
-  const quick=el("div",undefined,"decision-summary");
+  const quick=el("div",undefined,"decision-summary "+s.tone);
   quick.append(quickFact(s.hypothesis?"Проверить первым":"Следующий шаг",el("p",s.next_step,"action")));
   const citations=el("div",undefined,"fact-citations");
-  if(basis) citations.append(citedPage("Основание",basis));
-  if(workEvidence && workEvidence!==basis) citations.append(citedPage("Порядок проверки",workEvidence));
+  if(basis && !(note && basis.source_conflict)) citations.append(citedPage("Основание",basis));
+  if(workEvidence && workEvidence!==basis && !(note && workEvidence.source_conflict)) citations.append(citedPage("Порядок проверки",workEvidence));
   if(s.specification) citations.append(citedPage("Номинал двигателя",s.specification));
   if(citations.childElementCount) quick.append(quickFact("Источник",citations));
   if(s.tone==="anomaly"){
@@ -232,6 +258,12 @@ function showDiagnosis(response) {
     quick.append(quickFact("Подтвержденные детали",parts));
   }
   box.append(quick);
+  if(note){
+    const notice=el("section",undefined,"conflict-turn");
+    notice.setAttribute("aria-label","Расхождение в руководствах");
+    notice.append(el("h3","Расхождение в руководствах"),el("p",note,"detail"),refs(conflicting));
+    box.append(notice);
+  }
   if(s.specification) headingAndText(box,"Норматив двигателя",s.specification.specification||s.specification.answer);
   if(workEvidence?.answer){
     const details=el("details");
@@ -240,7 +272,7 @@ function showDiagnosis(response) {
     box.append(details);
   }
   const shown=new Set([basis,workEvidence,s.specification].filter(Boolean));
-  const remaining=evidence.filter(e=>!shown.has(e));
+  const remaining=evidence.filter(e=>!shown.has(e) && !(note && e.source_conflict));
   if(remaining.length){
     const details=el("details",undefined,"more-sources");
     details.append(el("summary",`Другие страницы руководства (${remaining.length})`),refs(remaining));
@@ -254,7 +286,7 @@ function showDiagnosis(response) {
   if(d.confidence!=null) metrics.append(el("span","Уверенность: "+percent(d.confidence)));
   box.append(metrics);
   if(s.quality_note) box.append(el("p",s.quality_note,"detail"));
-  if(s.can_draft) box.append(button("Подготовить заявку",makeDraft,"action-btn draftbtn"));
+  if(s.can_draft) box.append(button("Подготовить заявку",makeDraft,"primary action-btn draftbtn"));
   showHistory();
   focusResult(document.querySelector(".result"));
 }
@@ -304,6 +336,10 @@ function chatTurn(who,text,evidence,reply) {
   const words=chatInput.copy();
   turn.lang=chatInput.language();
   turn.append(el("b",who),el("p",text));
+  if(reply?.source_conflict){
+    turn.classList.add("conflict-turn");
+    turn.firstChild.after(el("h3",words.conflict));
+  }
   if(reply?.original_text) {
     const details=el("details");
     details.append(el("summary",words.original));
@@ -338,7 +374,7 @@ function logDiagnosis(result) {
 }
 $("diagnose").onclick=()=>run(async()=>{
   const r=await api("diagnose",{generation,language:chatInput.language()});
-  return ()=>{showDiagnosis(r);logDiagnosis(r);};
+  return ()=>showDiagnosis(r);
 },"Получаю результат проверки…");
 $("vehicle").onchange=()=>{
   photoRevision++;
@@ -371,7 +407,7 @@ function viewFleet(active) {
   for(const [id,flag] of [["worktab",!active],["fleettab",active]]) {
     if(flag)$(id).setAttribute("aria-current","page");else $(id).removeAttribute("aria-current");
   }
-  if(active)renderFleet("Все");
+  if(active)renderFleet(fleetBand);
 }
 function renderFleet(filter){
   fleetBand=filter;
@@ -386,14 +422,23 @@ function renderFleet(filter){
   const filtered=vlist.filter(x=>(filter==="Все"||x.v.band===filter)&&matchesVehicle(x.v,query));
   $("fleetCount").textContent=query?`Найдено машин: ${filtered.length} из ${fleet.length}`:`Показано машин: ${filtered.length}`;
   $("fleetlist").replaceChildren(...filtered.map(({v,s})=>{
-    const b=button("",async()=>{viewFleet(false);$("vehicleSearch").value="";filterVehicles();$("vehicle").value=v.vehicle_id;await setVehicle();document.querySelector(".history").open=true;focusResult(document.querySelector(".history summary"));},"fleetrow");
-    b.append(el("strong",v.vehicle_id),el("small",v.name+" · "+v.engine),el("span",v.band));return b;
+    const b=button("",async()=>{viewFleet(false);$("vehicle").value=v.vehicle_id;await setVehicle();$("historyShortcut").click();},"fleetrow");
+    const state=el("span",v.band,"fleet-status");
+    state.dataset.tone=String(order[v.band]);
+    const next=el("span",v.next_action,"fleet-next");
+    b.append(el("strong",v.vehicle_id),el("small",v.name+" · "+v.engine),el("small",date(s.checked_at),"fleet-date"),state,next);return b;
   }));
+  if(!filtered.length){
+    $("fleetlist").append(el("p","Машин по этим условиям нет.","detail"),button("Сбросить поиск и фильтр",()=>{
+      $("fleetSearch").value=fleetQuery="";renderFleet("Все");
+    }));
+  }
 }
 $("fleetSearch").oninput=()=>{fleetQuery=$("fleetSearch").value;renderFleet(fleetBand);};
 $("worktab").onclick=()=>viewFleet(false);$("fleettab").onclick=()=>viewFleet(true);
 (async()=>{
   try{fleet=await api("fleet");$("vehicle").replaceChildren(...fleet.map(v=>option(v.vehicle_id+" · "+v.name,v.vehicle_id)));
+    for(const id of ["findVehicle","findPhoto","historyShortcut"]) $(id).disabled=!fleet.length;
     filterVehicles();
     const preferred=fleet.find(v=>v.vehicle_id==="M333YK47");if(preferred)$("vehicle").value=preferred.vehicle_id;
     await setVehicle();

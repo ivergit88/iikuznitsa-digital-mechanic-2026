@@ -128,6 +128,29 @@ def test_ticket_keeps_hypothesis_and_page_for_the_observation(flow_env):
     assert flow.confirm(generation, preview["draft_id"])["ticket_id"].startswith("TKT-")
 
 
+def test_conflict_work_order_keeps_both_manual_references_and_cold_only_operation(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    evidence = [
+        {"manual":"236-3902150-Б РЭ (2010, 172 стр.)", "pdf_page":31,
+         "quote":"Тепловые зазоры регулировать на холодном двигателе или менее чем через 15 минут после остановки.",
+         "operation":"Для демонстрации регулируйте тепловые зазоры только на холодном двигателе. Даже спустя 15 минут двигатель может оставаться горячим.",
+         "engines":["ЯМЗ-236М2"]},
+        {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":269,
+         "quote":"Не ранее чем через 15 мин после остановки двигателя.", "engines":["ЯМЗ-236М2"]},
+        {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":276,
+         "quote":"На холодном двигателе или не ранее чем через 15 минут после его остановки.", "engines":["ЯМЗ-236М2"]},
+    ]
+
+    payload = flow._build_payload(diagnostic, evidence, "M333YK47", "S-0005")
+
+    assert payload["references"] == [
+        {"manual":"236-3902150-Б РЭ (2010, 172 стр.)", "pdf_page":31},
+        {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":269},
+        {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":276},
+    ]
+    assert payload["operations"] == [evidence[0]["operation"]]
+
+
 def test_vehicles_and_successful_ticket_use_server_diagnosis_and_manual_evidence(flow_env):
     flow, generation, diagnostic = anomalous_flow(flow_env)
 

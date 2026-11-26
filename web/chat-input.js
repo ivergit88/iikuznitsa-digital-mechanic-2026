@@ -6,7 +6,7 @@ const chatCopy = {
     hint:"Диктовка до 25 секунд. Текст можно исправить перед отправкой.", listening:"Идёт запись. Нажмите, чтобы закончить.",
     processing:"Распознаю речь…", ready:"Проверьте текст и отправьте вопрос.", denied:"Для диктовки разрешите доступ к микрофону или введите вопрос.",
     unsupported:"Микрофон недоступен в этом браузере. Введите вопрос с клавиатуры.", error:"Не удалось распознать речь. Повторите или введите вопрос.",
-    original:"Русский оригинал", translation:"Перевод", progress:"Проверяю по руководству двигателя…"
+    original:"Русский оригинал", translation:"Перевод", conflict:"Расхождение в руководствах", progress:"Проверяю по руководству двигателя…"
   },
   uz: {
     question:"Qo'llanma bo'yicha savol", example:"Yoqilg'i purkashning ilgarilash burchagini qanday tekshirish kerak?",
@@ -14,7 +14,7 @@ const chatCopy = {
     hint:"25 soniyagacha gapiring. Yuborishdan oldin matnni tahrirlashingiz mumkin.", listening:"Ovoz yozilmoqda. Tugatish uchun tugmani bosing.",
     processing:"Nutq matnga aylantirilmoqda…", ready:"Matnni tekshiring va savolni yuboring.", denied:"Mikrofonga ruxsat bering yoki savolni yozing.",
     unsupported:"O'zbekcha savolni klaviaturada yozing. Ovozli kiritish rus tilida ishlaydi.", error:"Nutqni tanib bo'lmadi. Takrorlang yoki savolni yozing.",
-    original:"Ruscha asl matn", translation:"Tarjima", progress:"Dvigatel qo'llanmasini tekshiryapman…"
+    original:"Ruscha asl matn", translation:"Tarjima", conflict:"Qo'llanmalarda tafovut bor", progress:"Dvigatel qo'llanmasini tekshiryapman…"
   },
   hi: {
     question:"पुस्तिका से सवाल", example:"ईंधन इंजेक्शन का अग्रिम कोण कैसे जाँचें?",
@@ -22,7 +22,7 @@ const chatCopy = {
     hint:"25 सेकंड तक बोलें। भेजने से पहले आप पाठ बदल सकते हैं।", listening:"रिकॉर्डिंग जारी है। रोकने के लिए बटन दबाएँ।",
     processing:"आवाज़ को पाठ में बदला जा रहा है…", ready:"पाठ जाँचें और सवाल भेजें।", denied:"माइक्रोफ़ोन की अनुमति दें या सवाल लिखें।",
     unsupported:"हिन्दी में सवाल टाइप करें। बोलकर लिखने की सुविधा रूसी में उपलब्ध है।", error:"आवाज़ पहचानने में समस्या हुई। दोबारा बोलें या सवाल लिखें।",
-    original:"रूसी मूल पाठ", translation:"अनुवाद", progress:"इंजन की पुस्तिका जाँची जा रही है…"
+    original:"रूसी मूल पाठ", translation:"अनुवाद", conflict:"पुस्तिकाओं में अंतर", progress:"इंजन की पुस्तिका जाँची जा रही है…"
   }
 };
 

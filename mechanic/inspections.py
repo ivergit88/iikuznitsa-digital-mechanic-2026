@@ -17,8 +17,6 @@ _RK409 = "zmz-40904-40905_rk_2025.pdf"
 # Each rule links the reported symptom to an inspection, without inferring that
 # a part has failed. Markers are checked against the physical page at runtime.
 _CHECKS = {
-    ("ЯМЗ-236М2","F01"): (_RE236,31,"цокот|клапан|стук","тепловой зазор в клапанном механизме",
-        "Проверить тепловые зазоры клапанного механизма на холодном двигателе."),
     ("ЯМЗ-236М2","F04"): (_RE236,28,"свист|ремн","контролировать их натяжение",
         "Проверить натяжение ремней привода агрегатов."),
     ("ЯМЗ-236М2","F03"): (_RE236,54,"температур|вентилятор","слабое натяжение или обрыв ремня водяного насоса",
@@ -69,6 +67,13 @@ def _verified_page(path, page, size, modified):
 
 
 def inspection_evidence(engine, diagnostic, paths):
+    if (engine == "ЯМЗ-236М2" and diagnostic.get("anomaly_type") == "F01"
+            and diagnostic.get("status") == "anomaly" and diagnostic.get("signal_quality") != "bad"
+            and re.search(r"цокот|клапан|стук", diagnostic.get("description", ""), flags=re.I)):
+        from .valve_conflict import verified_yamz236_conflict
+        # F01 is deliberately conflict-scoped: if either original is not
+        # verified, do not fall through to the older single-page instruction.
+        return verified_yamz236_conflict(paths)
     entry = _CHECKS.get((engine, diagnostic.get("anomaly_type")))
     if not entry or diagnostic.get("status") != "anomaly" or diagnostic.get("signal_quality") == "bad":
         return []

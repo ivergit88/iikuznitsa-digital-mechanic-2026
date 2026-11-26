@@ -1,0 +1,66 @@
+// Run against a local installation with the issued fleet and both mock services.
+const assert = require("node:assert/strict");
+const {test} = require("node:test");
+const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+
+for (const width of [360, 1440]) {
+  test(`search, diagnosis, confirmation and fleet navigation at ${width}px`, async () => {
+    const browser = await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE});
+    try {
+      const page = await browser.newPage({viewport:{width,height:800}, reducedMotion:"reduce"});
+      page.setDefaultTimeout(4500);
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.goto(process.env.LIVE_MECHANIC_URL || "http://127.0.0.1:8750");
+      const find = page.getByRole("button",{name:"Найти машину",exact:true});
+      await find.click();
+      const search = page.getByRole("searchbox",{name:"Номер, модель или двигатель"});
+      await search.fill("несуществующая");
+      await page.getByText("Совпадений нет. Попробуйте часть номера или название модели.").waitFor();
+      assert.equal(await page.locator("#vehicle").inputValue(),"M333YK47");
+      await search.fill("в 418 нк 98");
+      const hit = page.getByRole("button",{name:/B418HK98.*МАЗ-5337/});
+      await hit.focus();
+      await hit.press("Enter");
+      assert.equal(await page.locator("#vehicle").inputValue(),"B418HK98");
+      assert.equal(await page.locator("#vehiclePicker").isVisible(),false);
+      await page.locator("#vehicle").selectOption("M333YK47");
+      await page.locator("#session").selectOption("S-0005");
+      await page.locator("#diagnose").click();
+      await page.getByRole("heading",{name:"Возможен ранний впрыск топлива"}).waitFor();
+      if(width===360){
+        await page.getByRole("button",{name:"Спросить по замеру"}).click();
+        assert.ok(await page.locator("#question").evaluate(el=>document.activeElement===el));
+      }
+      await page.locator("#verdict").getByRole("button",{name:/Порядок проверки.*257/}).click();
+      await page.locator("#sourceImg").evaluate(img => img.decode());
+      await page.locator("#closeSource").click();
+      await page.getByRole("button",{name:"Подготовить заявку"}).click();
+      const confirm = page.getByRole("button",{name:"Подтвердить и отправить"});
+      await confirm.waitFor();
+      assert.ok(await page.locator("#draft h2").evaluate(el => el.getBoundingClientRect().top < innerHeight));
+      await confirm.click();
+      await page.getByText(/Заявка принята · TKT-/).waitFor();
+      await page.locator("#vehicle").selectOption("B418HK98");
+      await page.locator("#session").selectOption("S-0009");
+      await page.locator("#diagnose").click();
+      const conflict=page.locator("#verdict").getByRole("region",{name:"Расхождение в руководствах"});
+      await conflict.waitFor();
+      assert.equal(await conflict.getByRole("button").count(),3);
+      assert.match(await conflict.innerText(),/менее/);
+      await page.locator("#fleettab").click();
+      await page.locator("#fleetSearch").fill("zzzz");
+      await page.getByRole("button",{name:"Сбросить поиск и фильтр"}).click();
+      assert.equal(await page.locator("#fleetlist .fleetrow").count(),50);
+      await page.locator("#fleetstats button").filter({hasText:"Карантин"}).click();
+      await page.locator(".fleetrow").first().click();
+      await page.locator(".history[open] .histrow").first().waitFor();
+      await page.locator("#fleettab").click();
+      assert.match(await page.locator("#fleetstats [aria-pressed=true]").innerText(), /Карантин/);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      assert.deepEqual(errors,[]);
+    } finally {
+      await browser.close();
+    }
+  });
+}

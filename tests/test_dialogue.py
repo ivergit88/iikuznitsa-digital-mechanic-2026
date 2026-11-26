@@ -52,3 +52,13 @@ def test_other_engine_in_question_requires_explicit_switch():
     assert foreign_engine("ЯМЗ-536", "момент на ЯМЗ-53642?")
     assert foreign_engine("ЗМЗ-40904.10", "А на 40905.10?")
     assert not foreign_engine("ЯМЗ-536", "где смотреть масло на ЯМЗ 536?")
+
+
+def test_unrecognized_source_conflict_claim_is_not_answered_from_one_retrieved_passage():
+    from mechanic.dialogue import unresolved_source_conflict
+
+    reply = unresolved_source_conflict("Книги расходятся по регулировке клапанных зазоров на ЗМЗ-40905.10")
+
+    assert reply["mode"] == "unresolved_conflict"
+    assert reply["evidence"] == []
+    assert "специалист" in reply["text"].casefold()
