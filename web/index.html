@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#152d49">
+<title>Цифровой механик | НейроДВС</title><link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/style.css"><script src="/assets/app.js" defer></script>
+</head>
+<body>
+<header class="mast"><div class="wrap top"><div class="brand"><span aria-hidden="true" class="mark">М</span><span>Цифровой механик</span></div><span class="partner">НейроДВС</span></div></header>
+<main class="wrap">
+<nav aria-label="Рабочие места"><button id="worktab" aria-current="page">Рабочее место</button><button id="fleettab">Главный механик</button></nav>
+<div id="work">
+<section class="selection"><h1>Диагностика двигателя</h1><div class="choose">
+<label>Машина<select id="vehicle" aria-label="Машина"></select></label>
+<label>Акустическая проверка<select id="session" aria-label="Акустическая проверка"></select></label>
+<button id="diagnose" class="primary" disabled>Получить диагностику</button></div>
+<div id="context" class="context"></div></section>
+<div id="message" role="status" aria-live="polite"></div>
+<div class="workgrid"><section class="result" aria-label="Результат проверки">
+<h2>Заключение</h2><div id="verdict"><p class="empty">Выберите проверку и получите результат акустической диагностики.</p></div>
+<div id="draft"></div></section>
+<section class="chat"><h2>Диалог с механиком</h2><div id="conversation" role="log" aria-live="polite"></div>
+<form id="askform"><label for="question">Вопрос по руководству</label><textarea id="question" rows="2" maxlength="500" placeholder="Например, как проверить угол опережения впрыска?"></textarea><button id="ask" disabled>Задать вопрос</button></form></section></div>
+<details class="history"><summary>История машины</summary><div id="history"></div></details>
+</div>
+<section id="fleetview" hidden><h1>Состояние парка</h1><p>Последняя акустическая проверка каждой машины. Решение о выпуске принимает ОТК.</p><div id="fleetstats" class="filter"></div><div id="fleetlist"></div></section>
+</main>
+<dialog id="source"><header><div id="sourceTitle"></div><button id="closeSource">Закрыть</button></header><img id="sourceImg" alt="Изображение физической страницы руководства"><footer><a id="pdfLink" target="_blank" rel="noopener">Открыть оригинал PDF</a></footer></dialog>
+</body></html>
