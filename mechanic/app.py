@@ -277,7 +277,7 @@ def manual_file(manual: str = Query(max_length=250)):
 
 @app.get("/health")
 def health():
-    return {"status":"ok"}
+    return {"status":"ok", "revision":os.getenv("RELEASE_REVISION","local")}
 
 
 @app.get("/")
