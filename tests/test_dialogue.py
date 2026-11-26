@@ -1,3 +1,5 @@
+import pytest
+
 from mechanic.dialogue import describe, question_kind, safe_observation, select_answer
 
 
@@ -52,6 +54,13 @@ def test_other_engine_in_question_requires_explicit_switch():
     assert foreign_engine("ЯМЗ-536", "момент на ЯМЗ-53642?")
     assert foreign_engine("ЗМЗ-40904.10", "А на 40905.10?")
     assert not foreign_engine("ЯМЗ-536", "где смотреть масло на ЯМЗ 536?")
+
+
+@pytest.mark.parametrize("name", ["ЯМЗ-236НЕ2", "ЯМЗ-236БЕ2", "ЯМЗ-236М"])
+def test_yamz236_model_family_shorthand_does_not_match_other_modifications(name):
+    from mechanic.dialogue import foreign_engine
+
+    assert foreign_engine("ЯМЗ-236М2", f"Когда регулировать клапаны {name}?")
 
 
 def test_unrecognized_source_conflict_claim_is_not_answered_from_one_retrieved_passage():

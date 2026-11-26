@@ -40,7 +40,7 @@ def foreign_engine(engine, question):
     for numeric in re.findall(r"\b(4090[45]|5234)[.,]10\b", question):
         if numeric + "10" != compact(engine)[3:]:
             return True
-    named = re.findall(r"(?i)\b(?:[яз]мз|ямз|змз)[\s-]*(\d{3,5}(?:[.,]\d{1,3})?(?:[мm]\d+)?)", question)
+    named = re.findall(r"(?i)\b(?:[яз]мз|ямз|змз)[\s-]*(\d{3,5}(?:[.,]\d{1,3})?(?:[а-яa-z]*\d*)?)", question)
     variant = compact(engine)[3:]
     return any(compact(number) != variant
                and not (engine == "ЯМЗ-236М2" and compact(number) == "236")

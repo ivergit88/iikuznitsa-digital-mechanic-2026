@@ -26,7 +26,13 @@ def test_yamz236_f01_returns_conflicting_rules_and_cold_only_demo_operation(tmp_
     re_manual = next(row for row in _CATALOG if row[1] == "ЯМЗ_236_руководство по эксплуатации.pdf")[0]
     rk_manual = next(row for row in _CATALOG if row[1] == "ЯМЗ_236_руководство по РЕМОНТУ.pdf")[0]
     sources = {}
-    font = Path("C:/Windows/Fonts/arial.ttf")
+    font = next((candidate for candidate in (
+        Path("C:/Windows/Fonts/arial.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+    ) if candidate.is_file()), None)
+    if font is None:
+        pytest.skip("A Unicode TrueType font is needed to generate the Russian PDF fixture.")
     for filename, pages in [
         ("ЯМЗ_236_руководство по эксплуатации.pdf", {31: "Тепловой зазор в клапанном механизме. Тепловые зазоры регулировать на холодном двигателе или менее чем через 15 минут после его остановки.", 172: "Конец РЭ."}),
         ("ЯМЗ_236_руководство по РЕМОНТУ.pdf", {
