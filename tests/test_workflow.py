@@ -1,0 +1,274 @@
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+import pytest
+
+from mechanic.workflow import Workflow
+
+
+class MockHandler(BaseHTTPRequestHandler):
+    records = []
+    ticket_number = 0
+    drop_ticket_response = False
+
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        type(self).records.append((self.path, body))
+        if self.path == "/diagnose":
+            pair = (body["vehicle_id"], body["session_id"])
+            status, quality, kind, score, confidence = {
+                ("M333YK47", "S-0005"): ("anomaly", "good", "F08", 0.76, 0.73),
+                ("M333YK47", "S-0001"): ("normal", "good", None, 0.05, 0.81),
+                ("P456AT178", "S-0003"): ("check_failed", "bad", None, None, None),
+                ("HIGH", "S-0001"): ("anomaly", "good", "F02", 0.85, 0.60),
+                ("WARN", "S-0001"): ("anomaly", "warning", "F02", 0.95, 0.70),
+                ("LOW", "S-0001"): ("anomaly", "warning", "F13", 0.63, 0.48),
+            }[pair]
+            result = {
+                **body,
+                "status": status,
+                "anomaly_type": kind,
+                "anomaly_title": {"F02": "Низкое давление масла", "F08": "Дизельная топливоподача", "F13": "Подача бензина"}.get(kind),
+                "anomaly_score": score,
+                "confidence": confidence,
+                "signal_quality": quality,
+                "description": "Стук и дымление" if kind else "Проверка без отклонения",
+                "model_version": "mock-v1",
+            }
+            status_code = 200
+        elif self.path == "/tickets":
+            if type(self).drop_ticket_response:
+                self.close_connection = True
+                return
+            type(self).ticket_number += 1
+            result = {"ticket_id": f"TKT-{type(self).ticket_number:04d}", "status": "created"}
+            status_code = 201
+        else:
+            status_code, result = 404, {"detail": "not found"}
+        payload = json.dumps(result).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+@pytest.fixture
+def flow_env(tmp_path):
+    MockHandler.records = []
+    MockHandler.ticket_number = 0
+    MockHandler.drop_ticket_response = False
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    vehicles = {
+        "vehicles": [
+            {
+                "vehicle_id": "M333YK47",
+                "engine_model": "ЯМЗ-236М2",
+                "sessions": [
+                    {"session_id": "S-0005", "status": "anomaly"},
+                    {"session_id": "S-0001", "status": "normal"},
+                ],
+            },
+            {
+                "vehicle_id": "P456AT178",
+                "engine_model": "ЯМЗ-236М2",
+                "sessions": [{"session_id": "S-0003", "status": "check_failed"}],
+            },
+            {"vehicle_id": "HIGH", "engine_model": "ЯМЗ-236М2", "sessions": [{"session_id": "S-0001", "status": "anomaly"}]},
+            {"vehicle_id": "WARN", "engine_model": "ЯМЗ-236М2", "sessions": [{"session_id": "S-0001", "status": "anomaly"}]},
+            {"vehicle_id": "LOW", "engine_model": "ЯМЗ-236М2", "sessions": [{"session_id": "S-0001", "status": "anomaly"}]},
+        ]
+    }
+    path = tmp_path / "vehicles.json"
+    path.write_text(json.dumps(vehicles, ensure_ascii=False), encoding="utf-8")
+    db_path = tmp_path / "state.sqlite"
+    try:
+        yield path, db_path, url
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def evidence(engine="ЯМЗ-236М2", operation="Проверить угол опережения впрыска"):
+    return [{
+        "manual": "236.01.01 РК",
+        "pdf_page": 255,
+        "operation": operation,
+        "quote": "Проверить установку угла опережения впрыска.",
+        "engines": [engine],
+    }]
+
+
+def anomalous_flow(flow_env):
+    path, db_path, url = flow_env
+    flow = Workflow(path, db_path, url, url)
+    generation = flow.select("M333YK47", "S-0005")
+    diagnostic = flow.diagnose(generation)
+    return flow, generation, diagnostic
+
+
+def test_vehicles_and_successful_ticket_use_server_diagnosis_and_manual_evidence(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+
+    assert flow.vehicles()[0]["vehicle_id"] == "M333YK47"
+    assert diagnostic["anomaly_type"] == "F08"
+    preview = flow.draft(generation, diagnostic, evidence())
+    assert preview["payload"]["references"] == [{"manual": "236.01.01 РК", "pdf_page": 255}]
+    assert preview["payload"]["operations"] == ["Проверить угол опережения впрыска"]
+    result = flow.confirm(generation, preview["draft_id"])
+
+    assert result["ticket_id"] == "TKT-0001"
+    assert sum(path == "/tickets" for path, _ in MockHandler.records) == 1
+    assert flow.receipts("M333YK47") == [
+        {"vehicle_id": "M333YK47", "session_id": "S-0005", "ticket_id": "TKT-0001", "state": "sent"}
+    ]
+
+
+@pytest.mark.parametrize("vehicle,session", [("M333YK47", "S-0001"), ("P456AT178", "S-0003")])
+def test_normal_or_failed_record_cannot_create_draft_or_ticket(flow_env, vehicle, session):
+    path, db_path, url = flow_env
+    flow = Workflow(path, db_path, url, url)
+    generation = flow.select(vehicle, session)
+    diagnostic = flow.diagnose(generation)
+
+    with pytest.raises(ValueError, match="пригод"):
+        flow.draft(generation, diagnostic, evidence())
+    assert not [body for path, body in MockHandler.records if path == "/tickets"]
+
+
+def test_unconfirmed_draft_sends_nothing_and_bad_engine_or_empty_operation_is_rejected(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    draft = flow.draft(generation, diagnostic, evidence())
+    with pytest.raises(ValueError, match="подтверд"):
+        flow.confirm(generation, "missing-draft")
+    with pytest.raises(ValueError, match="двигател"):
+        flow.draft(generation, diagnostic, evidence("ЯМЗ-536"))
+    with pytest.raises(ValueError, match="операц"):
+        flow.draft(generation, diagnostic, evidence(operation=""))
+    assert not [body for path, body in MockHandler.records if path == "/tickets"]
+    assert draft["draft_id"]
+
+
+def test_reselect_revokes_draft_and_stale_generation_cannot_diagnose_or_confirm(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    draft = flow.draft(generation, diagnostic, evidence())
+    next_generation = flow.select("M333YK47", "S-0001")
+
+    assert next_generation > generation
+    with pytest.raises(ValueError, match="измен"):
+        flow.confirm(generation, draft["draft_id"])
+    with pytest.raises(ValueError, match="измен"):
+        flow.diagnose(generation)
+    assert not [body for path, body in MockHandler.records if path == "/tickets"]
+
+
+def test_successful_confirmation_is_idempotent_even_after_workflow_restarts(flow_env):
+    path, db_path, url = flow_env
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    draft = flow.draft(generation, diagnostic, evidence())
+    first = flow.confirm(generation, draft["draft_id"])
+
+    restarted = Workflow(path, db_path, url, url)
+    repeated = restarted.confirm(generation, draft["draft_id"])
+    assert first["ticket_id"] == repeated["ticket_id"] == "TKT-0001"
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def test_duplicate_draft_reuses_id_and_changed_payload_revokes_old_confirmation(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    first = flow.draft(generation, diagnostic, evidence())
+    repeated = flow.draft(generation, diagnostic, evidence())
+    assert repeated["draft_id"] == first["draft_id"]
+
+    changed = flow.draft(generation, diagnostic, evidence(operation="Осмотреть топливный насос"))
+    assert changed["draft_id"] != first["draft_id"]
+    assert changed["payload"]["operations"] == ["Осмотреть топливный насос"]
+    with pytest.raises(ValueError, match="Черновик устарел"):
+        flow.confirm(generation, first["draft_id"])
+    result = flow.confirm(generation, changed["draft_id"])
+    assert result["ticket_id"] == "TKT-0001"
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def test_sent_payload_reuse_after_reselection_returns_old_receipt_without_post(flow_env):
+    path, db_path, url = flow_env
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    first = flow.draft(generation, diagnostic, evidence())
+    sent = flow.confirm(generation, first["draft_id"])
+
+    next_generation = flow.select("M333YK47", "S-0005")
+    next_diagnosis = flow.diagnose(next_generation)
+    repeated = flow.draft(next_generation, next_diagnosis, evidence())
+    result = Workflow(path, db_path, url, url).confirm(next_generation, repeated["draft_id"])
+    assert repeated["draft_id"] == first["draft_id"]
+    assert result["ticket_id"] == sent["ticket_id"] == "TKT-0001"
+    assert result["duplicate"] is True
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def test_lost_ticket_response_is_durable_uncertain_and_never_retried(flow_env):
+    path, db_path, url = flow_env
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    draft = flow.draft(generation, diagnostic, evidence())
+    MockHandler.drop_ticket_response = True
+
+    with pytest.raises(RuntimeError, match="неизвест"):
+        flow.confirm(generation, draft["draft_id"])
+    restarted = Workflow(path, db_path, url, url)
+    with pytest.raises((RuntimeError, ValueError), match="неизвест|повтор"):
+        restarted.confirm(generation, draft["draft_id"])
+    with pytest.raises(RuntimeError, match="неизвест"):
+        restarted.draft(generation, diagnostic, evidence())
+
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+    assert flow.receipts("M333YK47")[0]["state"] == "uncertain"
+    assert flow.receipts("M333YK47")[0]["ticket_id"] is None
+
+
+def test_two_concurrent_confirmations_make_one_post_and_share_receipt(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    draft = flow.draft(generation, diagnostic, evidence())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(flow.confirm, generation, draft["draft_id"]) for _ in range(2)]
+        results = [future.result(timeout=5) for future in futures]
+
+    assert {result["ticket_id"] for result in results} == {"TKT-0001"}
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def test_client_cannot_replace_authoritative_diagnosis_or_invent_parts(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    forged = dict(diagnostic, anomaly_type="F12", vehicle_id="P456AT178")
+    with pytest.raises(ValueError):
+        flow.draft(generation, forged, evidence())
+
+    preview = flow.draft(generation, diagnostic, evidence())
+    assert preview["payload"]["spare_parts"] == []
+    assert preview["payload"]["anomaly_type"] == "F08"
+
+
+def test_priority_uses_conservative_quality_and_confidence_rule(flow_env):
+    path, db_path, url = flow_env
+    flow = Workflow(path, db_path, url, url)
+    for vehicle_id, expected in [("HIGH", "high"), ("WARN", "medium")]:
+        generation = flow.select(vehicle_id, "S-0001")
+        diagnostic = flow.diagnose(generation)
+        preview = flow.draft(generation, diagnostic, evidence())
+        assert preview["payload"]["urgency"] == expected
+        assert preview["urgency_reason"]
+
+    generation = flow.select("LOW", "S-0001")
+    diagnostic = flow.diagnose(generation)
+    with pytest.raises(ValueError, match="порог"):
+        flow.draft(generation, diagnostic, evidence())
