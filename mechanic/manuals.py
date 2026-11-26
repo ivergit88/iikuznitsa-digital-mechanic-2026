@@ -96,6 +96,18 @@ _F08_236_PAGES = (
      ("6.5.4 проверить угол опережения впрыска топлива",),
      "Проверить угол опережения впрыска топлива по п. 6.5.4; регулировка описана в п. 5.12.1."),
 )
+_F02_236_PAGES = (
+    ("236-3902150-Б РЭ (2010, 172 стр.)", 19,
+     ("давление масла на прогретом двигателе", "при 2100 об/мин"), None),
+    ("236-3902150-Б РЭ (2010, 172 стр.)", 53,
+     ("пониженное давление масла в системе смазки", "неисправен манометр"),
+     "Проверить показание исправным манометром; при неисправности заменить манометр исправным."),
+)
+_F02_536_PAGES = (
+    (_YAMZ536_MANUAL, 218,
+     ("14 давление масла ниже допустимого", "проверить давление масла эталонным манометром"),
+     "При низком давлении масла проверить его эталонным манометром или диагностическим прибором; при необходимости заменить датчик или указатель."),
+)
 
 
 class Manuals:
@@ -282,11 +294,13 @@ class Manuals:
         return result[:limit]
 
     def diagnostic_evidence(self, engine: str, diagnostic: dict) -> list[dict]:
-        """Return a small verified evidence set for the S1 F08 / ЯМЗ-236М2 case."""
+        """Return a small, symptom-scoped evidence set for verified engine/fault pairs."""
         if not isinstance(diagnostic, dict) or diagnostic.get("status") != "anomaly":
             return []
-        if engine == "ЯМЗ-236М2" and diagnostic.get("anomaly_type") == "F08":
+        if engine == "ЯМЗ-236М2" and diagnostic.get("anomaly_type") == "F08" and self._is_yamz236_knock_diagnostic(diagnostic):
             curated_pages = _F08_236_PAGES
+        elif engine == "ЯМЗ-236М2" and diagnostic.get("anomaly_type") == "F02":
+            curated_pages = _F02_236_PAGES
         elif engine == "ЗМЗ-5234.10" and diagnostic.get("anomaly_type") == "F12":
             curated_pages = tuple(
                 ("Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)",
@@ -297,6 +311,8 @@ class Manuals:
                 term in (diagnostic.get("description") or "").casefold()
                 for term in ("стук", "жестк")):
             curated_pages = _YAMZ536_F08_PAGES
+        elif engine == "ЯМЗ-536" and diagnostic.get("anomaly_type") == "F02":
+            curated_pages = _F02_536_PAGES
         elif engine in ("ЗМЗ-40904.10", "ЗМЗ-40905.10") and diagnostic.get("anomaly_type") == "F12":
             curated_pages = _ZMZ409_F12_PAGES
         else:
@@ -386,8 +402,19 @@ class Manuals:
             and "угол" in folded
             and "опереж" in folded
             and "впрыск" in folded
-            and any(term in folded for term in ("провер", "как", "check"))
+            and any(term in folded for term in ("провер", "свер", "check"))
+            and not any(term in folded for term in (
+                "допуст", "погреш", "точност", "точно", "сколько", "значен",
+                "градус", "град.", "кпа", "кгс", "н·м", "нм", "момент",
+                "затяж", "болт", "зазор", "мм",
+            ))
+            and not any(character.isdigit() for character in query)
         )
+
+    @staticmethod
+    def _is_yamz236_knock_diagnostic(diagnostic: dict) -> bool:
+        description = (diagnostic.get("description") or "").casefold()
+        return any(term in description for term in ("стук", "жестк"))
 
     def _yamz236_angle_answer(self) -> dict | None:
         manual = "236.01.01 РК (2014, 287 стр.)"

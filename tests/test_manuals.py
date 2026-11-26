@@ -38,8 +38,11 @@ def make_pdf(path, pages):
 @pytest.fixture
 def manual_sources(tmp_path):
     make_pdf(tmp_path / YAMZ236_RE, {
+        19: "Давление масла на прогретом двигателе должно быть 400-700 кПа "
+            "при 2100 об/мин и не менее 100 кПа при минимальной частоте холостого хода.",
         53: "Двигатель стучит. Ранний впрыск топлива в цилиндры. "
-            "Отрегулировать угол опережения впрыскивания топлива.",
+            "Отрегулировать угол опережения впрыскивания топлива. "
+            "Пониженное давление масла в системе смазки. Неисправен манометр - заменить исправным.",
     })
     make_pdf(tmp_path / YAMZ236_RK, {
         255: "5.12 Установка топливного насоса высокого давления и "
@@ -93,7 +96,10 @@ def test_search_is_scoped_to_exact_engine_and_abstains_on_no_match(manual_source
 
 def test_diagnostic_evidence_has_curated_f08_pages_and_operations(manual_sources, tmp_path):
     manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
-    diagnostic = {"status": "anomaly", "anomaly_type": "F08"}
+    diagnostic = {
+        "status": "anomaly", "anomaly_type": "F08",
+        "description": "Жёсткая работа с резким стуком в цилиндрах, дымный выхлоп",
+    }
 
     evidence = manuals.diagnostic_evidence("ЯМЗ-236М2", diagnostic)
 
@@ -126,6 +132,50 @@ def test_curated_f08_evidence_does_not_escape_its_case(manual_sources, tmp_path,
     manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
 
     assert manuals.diagnostic_evidence(engine, diagnostic) == []
+
+
+def test_yamz236_f08_requires_the_knock_symptom_from_s1(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    assert manuals.diagnostic_evidence("ЯМЗ-236М2", {
+        "status": "anomaly", "anomaly_type": "F08", "description": "Двигатель дымит, мощности мало",
+    }) == []
+    assert manuals.diagnostic_evidence("ЯМЗ-236М2", {
+        "status": "anomaly", "anomaly_type": "F08", "description": "Неравномерная подача топлива",
+    }) == []
+
+
+def test_yamz236_f02_low_pressure_cites_operating_limits_and_gauge_check(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    evidence = manuals.diagnostic_evidence("ЯМЗ-236М2", {
+        "status": "anomaly", "anomaly_type": "F02",
+        "description": "Глухой стук в нижней части блока, низкое давление масла",
+    })
+
+    assert [(row["pdf_page"]) for row in evidence] == [19, 53]
+    assert "400" in evidence[0]["quote"] and "700 кПа" in evidence[0]["quote"]
+    assert "Давление масла на прогретом двигателе" in evidence[0]["quote"]
+    assert "манометр" in evidence[1]["operation"]
+
+
+def test_yamz536_f02_uses_its_own_pressure_measurement_procedure(manual_sources, tmp_path):
+    make_pdf(manual_sources / YAMZ536_RE, {
+        218: "14 Давление масла ниже допустимого. Неисправен датчик или указатель давления. "
+             "Проверить давление масла эталонным манометром или диагностическим прибором; "
+             "при необходимости заменить датчик или указатель давления.",
+    })
+    make_pdf(manual_sources / YAMZ536_RK, {1: "Руководство по ремонту ЯМЗ-536."})
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    evidence = manuals.diagnostic_evidence("ЯМЗ-536", {
+        "status": "anomaly", "anomaly_type": "F02",
+        "description": "Низкий гул, сигнал датчика давления масла ниже нормы",
+    })
+
+    assert len(evidence) == 1
+    assert evidence[0]["pdf_page"] == 218
+    assert "эталонным манометром" in evidence[0]["operation"]
 
 
 def test_search_indexes_each_engine_of_shared_manual(manual_sources, tmp_path):
@@ -184,6 +234,19 @@ def test_yamz_angle_question_prioritizes_verified_p257_answer(manual_sources, tm
     assert "со стороны привода вентилятора" in hits[0]["answer"]
     assert "метки" in hits[0]["answer"]
     assert "32-40" not in hits[0]["answer"]
+
+
+@pytest.mark.parametrize("query", [
+    "Как проверить допустимую погрешность угла опережения впрыска в градусах?",
+    "Какой момент затяжки болтов при установке угла опережения впрыска?",
+    "Какое значение угла опережения впрыска указано в градусах?",
+])
+def test_yamz_angle_procedure_answer_does_not_claim_numeric_or_torque(query, manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", query)
+
+    assert all("answer" not in row for row in hits)
 
 
 def test_zmz5234_f12_evidence_is_engine_scoped_and_uses_verified_gap(manual_sources, tmp_path):
