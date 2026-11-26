@@ -43,7 +43,7 @@ def describe(diagnostic, evidence):
     status = diagnostic["status"]
     quality = diagnostic.get("signal_quality")
     base = {"can_draft": False, "evidence": [], "risk": "", "observation": "",
-            "hypothesis": "", "parts": [], "quality_note": "", "procedure": None}
+            "hypothesis": "", "parts": [], "quality_note": "", "procedure": None, "specification": None}
     if status == "check_failed" or quality == "bad":
         return dict(base, title="Запись непригодна", next_step="Повторите акустический замер.",
                     observation=safe_observation(diagnostic.get("description")), tone="failed")
@@ -65,10 +65,12 @@ def describe(diagnostic, evidence):
     first = works[0] if works else "В руководстве не найдена подтвержденная операция для этого отклонения. Рекомендуется дефектовка."
     if weak:
         first = "Повторите замер, чтобы уточнить результат с низкой уверенностью."
-    procedure = next((e for e in evidence if e.get("answer")), None)
+    procedure = next((e for e in evidence if e.get("answer") and not e.get("specification")), None)
+    specification = next((e for e in evidence if e.get("specification")), None)
     return dict(base, title="Выявлено отклонение", tone="anomaly", hypothesis=hypothesis,
                 observation=safe_observation(diagnostic.get("description")), risk=risk,
-                next_step=first, evidence=evidence, procedure=procedure, can_draft=bool(works and not weak),
+                next_step=first, evidence=evidence, procedure=procedure, specification=specification,
+                can_draft=bool(works and not weak),
                 quality_note=("В записи есть помехи. Гипотезу нужно проверить." if noisy else
                               "Уверенность в классификации снижена." if weak else ""))
 

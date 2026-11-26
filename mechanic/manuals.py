@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -107,6 +108,24 @@ _F02_536_PAGES = (
     (_YAMZ536_MANUAL, 218,
      ("14 давление масла ниже допустимого", "проверить давление масла эталонным манометром"),
      "При низком давлении масла проверить его эталонным манометром или диагностическим прибором; при необходимости заменить датчик или указатель."),
+)
+_YAMZ236_RE_MANUAL = "236-3902150-Б РЭ (2010, 172 стр.)"
+_YAMZ236_RE_ENGINE = "ЯМЗ-236М2"
+_YAMZ236_RE_SHA256 = "4268a9519e02a668a826fe6d154de0360f6767015868ca2de7410ba570d73dd1"
+_YAMZ236_ANGLE_SPECIFICATION = {
+    "parameter": "Установочный угол опережения впрыска",
+    "unit": "градусы",
+    "value": 15,
+    "qualifier": "номинальный",
+    "engine": _YAMZ236_RE_ENGINE,
+}
+_YAMZ236_ANGLE_SPEC_QUOTE = (
+    "Установочный угол опережения впрыска для ЯМЗ-236М2 - 15° "
+    "(первый столбец таблицы на физической стр. 8)."
+)
+_YAMZ236_ANGLE_TOLERANCE_ANSWER = (
+    "Руководство указывает номинальный установочный угол 15° для ЯМЗ-236М2. "
+    "Допустимое отклонение от этого значения в таблице не указано."
 )
 
 
@@ -255,6 +274,19 @@ class Manuals:
                 "source_type": "pdf_text",
             })
 
+        if self._is_yamz236_angle_tolerance_query(engine, query):
+            specification = self._yamz236_visual_angle_specification()
+            if specification is None:
+                return []
+            specification["answer"] = _YAMZ236_ANGLE_TOLERANCE_ANSWER
+            return [specification][:limit]
+        if self._is_yamz236_nominal_angle_query(engine, query):
+            specification = self._yamz236_visual_angle_specification()
+            if specification is None:
+                return []
+            specification["answer"] = "Установочный угол опережения впрыска для ЯМЗ-236М2 по таблице - 15° (номинальное значение)."
+            return [specification][:limit]
+
         if self._is_zmz5234_intake_order_query(engine, query):
             visual = self._visual_transcription()
             if visual is not None:
@@ -357,6 +389,10 @@ class Manuals:
                 if operation:
                     result["operation"] = operation
                 evidence.append(result)
+        if engine == _YAMZ236_RE_ENGINE and diagnostic.get("anomaly_type") == "F08" and self._is_yamz236_knock_diagnostic(diagnostic):
+            specification = self._yamz236_visual_angle_specification()
+            if specification is not None:
+                evidence.insert(1, specification)
         return evidence
 
     @staticmethod
@@ -398,8 +434,7 @@ class Manuals:
     def _is_yamz236_angle_check_query(engine: str, query: str) -> bool:
         folded = query.casefold()
         return (
-            engine == "ЯМЗ-236М2"
-            and "угол" in folded
+            Manuals._has_yamz236_angle_subject(engine, query)
             and "опереж" in folded
             and "впрыск" in folded
             and any(term in folded for term in ("провер", "свер", "check"))
@@ -412,9 +447,93 @@ class Manuals:
         )
 
     @staticmethod
+    def _has_yamz236_angle_subject(engine: str, query: str) -> bool:
+        folded = query.casefold()
+        return (
+            engine == _YAMZ236_RE_ENGINE
+            and any(term in folded for term in ("угол", "угла", "угле", "углу", "углы", "углов"))
+            and "опереж" in folded
+            and "впрыск" in folded
+        )
+
+    @classmethod
+    def _is_yamz236_angle_tolerance_query(cls, engine: str, query: str) -> bool:
+        folded = query.casefold()
+        return cls._has_yamz236_angle_subject(engine, query) and any(term in folded for term in (
+            "допуск", "допуст", "погреш", "отклон", "точност", "±", "tolerance", "deviation",
+        ))
+
+    @classmethod
+    def _is_yamz236_nominal_angle_query(cls, engine: str, query: str) -> bool:
+        folded = query.casefold()
+        if not cls._has_yamz236_angle_subject(engine, query):
+            return False
+        if cls._is_yamz236_angle_tolerance_query(engine, query):
+            return False
+        if cls._is_yamz236_angle_check_query(engine, query):
+            return False
+        if any(term in folded for term in ("провер", "свер", "check")) and not any(
+                term in folded for term in ("номинальн", "значен", "сколько")):
+            return False
+        return any(term in folded for term in (
+            "установочн", "номинальн", "значен", "сколько", "градус", "величин", "указан",
+            "какой угол", "какова величина", "какое значение", "сколько составляет",
+        ))
+
+    @staticmethod
     def _is_yamz236_knock_diagnostic(diagnostic: dict) -> bool:
         description = (diagnostic.get("description") or "").casefold()
         return any(term in description for term in ("стук", "жестк"))
+
+    def _yamz236_visual_angle_specification(self) -> dict | None:
+        manual = _YAMZ236_RE_MANUAL
+        if _MANUAL_BY_ID.get(manual) != ("ЯМЗ_236_руководство по эксплуатации.pdf", (_YAMZ236_RE_ENGINE,)):
+            return None
+        path = self._paths.get(manual)
+        if path is None or path.name.casefold() != "ЯМЗ_236_руководство по эксплуатации.pdf".casefold():
+            return None
+        try:
+            with path.open("rb") as source:
+                fingerprint = hashlib.file_digest(source, "sha256").hexdigest()
+            if fingerprint != _YAMZ236_RE_SHA256:
+                return None
+            with pymupdf.open(path) as pdf:
+                if len(pdf) != 172:
+                    return None
+                title = (pdf.metadata or {}).get("title", "")
+                if "236-3902150-Б РЭ" not in title or "ЯМЗ-236М2" not in title:
+                    return None
+                page_text = _SPACE.sub(" ", pdf[7].get_text("text") or "")
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+        normalized = page_text.casefold().replace("\u00ad", "-")
+        normalized = normalized.translate(str.maketrans({"‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-"}))
+        normalized = re.sub(r"(?<=[а-яё])[‐‑–—-]\s+(?=[а-яё])", "", normalized)
+        engines = (
+            "ямз-236м2", "ямз-238м2", "ямз-238ам2", "ямз-238вм", "ямз-238гм2", "ямз-238км2",
+        )
+        header_positions = [normalized.find(engine) for engine in engines]
+        if any(position < 0 for position in header_positions) or header_positions != sorted(header_positions):
+            return None
+        row_start = normalized.find("установочный угол опережения впрыска, градусы")
+        row_end = normalized.find("муфта опережения впрыска", row_start + 1)
+        if row_start < 0 or row_end < 0:
+            return None
+        row_values = re.findall(r"(?<!\w)\d+(?!\w)", normalized[row_start:row_end])
+        if row_values != ["15", "15", "15", "15", "15", "10"]:
+            return None
+
+        return {
+            "manual": manual,
+            "pdf_page": 8,
+            "quote": _YAMZ236_ANGLE_SPEC_QUOTE,
+            "engines": [_YAMZ236_RE_ENGINE],
+            "source_type": "manual_visual_table",
+            "source_fingerprint": fingerprint,
+            "specification": _YAMZ236_ANGLE_SPEC_QUOTE,
+            "specification_data": dict(_YAMZ236_ANGLE_SPECIFICATION),
+        }
 
     def _yamz236_angle_answer(self) -> dict | None:
         manual = "236.01.01 РК (2014, 287 стр.)"

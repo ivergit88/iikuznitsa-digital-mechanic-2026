@@ -1,7 +1,10 @@
-import pymupdf
-import pytest
+import hashlib
 from pathlib import Path
 
+import pymupdf
+import pytest
+
+from mechanic import manuals as manuals_module
 from mechanic.manuals import Manuals
 
 
@@ -19,7 +22,7 @@ _UNICODE_FONTS = (
 )
 
 
-def make_pdf(path, pages):
+def make_pdf(path, pages, metadata=None):
     font = next((candidate for candidate in _UNICODE_FONTS if candidate.is_file()), None)
     if font is None:
         pytest.skip("A Unicode TrueType font is needed to generate the Russian PDF fixture.")
@@ -31,6 +34,8 @@ def make_pdf(path, pages):
                 pymupdf.Rect(50, 40, 540, 800), pages[page_number],
                 fontname="Fixture", fontfile=str(font), fontsize=10,
             )
+    if metadata:
+        document.set_metadata(metadata)
     document.save(path)
     document.close()
 
@@ -119,6 +124,50 @@ def test_diagnostic_evidence_has_curated_f08_pages_and_operations(manual_sources
     assert "answer" in evidence[3]
     assert evidence[2]["source_type"] == "manual_visual_transcription"
     assert all(row["engines"] == ["ЯМЗ-236М2"] for row in evidence)
+
+
+def test_s1_adds_visual_nominal_angle_from_fingerprinted_manual_page8(manual_sources, tmp_path, monkeypatch):
+    manual_pdf = manual_sources / YAMZ236_RE
+    make_pdf(manual_pdf, {
+        8: "Модели двигателей Показатели ЯМЗ-236М2 ЯМЗ-238М2 ЯМЗ-238АМ2 ЯМЗ-238ВМ "
+           "ЯМЗ-238ГМ2 ЯМЗ-238КМ2 Установочный угол опереже-\nния впрыска, градусы. "
+           "15 15 15 15 15 10 Муфта опережения впрыска",
+        53: "Двигатель стучит. Ранний впрыск топлива в цилиндры.",
+        172: "Конец руководства.",
+    }, metadata={"title": "Двигатели ЯМЗ-236М2,ЯМЗ-238М2, руководство по эксплуатации 236-3902150-Б РЭ"})
+    fingerprint = hashlib.sha256(manual_pdf.read_bytes()).hexdigest()
+    monkeypatch.setattr(manuals_module, "_YAMZ236_RE_SHA256", fingerprint)
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+    diagnostic = {
+        "status": "anomaly", "anomaly_type": "F08",
+        "description": "Жёсткая работа с резким стуком в цилиндрах, дымный выхлоп",
+    }
+
+    evidence = manuals.diagnostic_evidence("ЯМЗ-236М2", diagnostic)
+    nominal = manuals.search("ЯМЗ-236М2", "Сколько градусов установочный угол опережения впрыска?")
+    tolerance = manuals.search("ЯМЗ-236М2", "Какое допустимое отклонение установочного угла опережения впрыска?")
+
+    row = next(item for item in evidence if item["pdf_page"] == 8)
+    assert row["manual"] == "236-3902150-Б РЭ (2010, 172 стр.)"
+    assert row["source_type"] == "manual_visual_table"
+    assert row["source_fingerprint"] == fingerprint
+    assert "15°" in row["specification"]
+    assert row["specification_data"] == {
+        "parameter": "Установочный угол опережения впрыска",
+        "unit": "градусы", "value": 15, "qualifier": "номинальный", "engine": "ЯМЗ-236М2",
+    }
+    assert [(item["pdf_page"], item["specification_data"]["value"]) for item in nominal] == [(8, 15)]
+    assert tolerance[0]["pdf_page"] == 8
+    assert "номинальный установочный угол 15°" in tolerance[0]["answer"]
+    assert "Допустимое отклонение" in tolerance[0]["answer"]
+    assert "не указано" in tolerance[0]["answer"]
+
+
+def test_nominal_angle_query_fails_closed_for_unfingerprinted_manual(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", "Какое значение установочного угла опережения впрыска?")
+    assert all("specification" not in row for row in hits)
 
 
 @pytest.mark.parametrize("engine,diagnostic", [

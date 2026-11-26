@@ -4,6 +4,7 @@ The configuration lives on the deployment host. Only the generated redirect
 document is uploaded to the designated public object-storage bucket.
 """
 import argparse
+import ctypes
 from datetime import datetime
 import json
 import logging
@@ -64,6 +65,7 @@ def serve(config):
     tunnel_log = state / "tunnel.log"
     published = None
     failures = 0
+    missed_health_checks = 0
 
     def start(name, args, cwd):
         with (state / (name + ".log")).open("ab") as log:
@@ -78,6 +80,10 @@ def serve(config):
         ("web", ROOT, "mechanic.app:app", api_port),
     ]
     try:
+        if os.name == "nt" and config.get("keep_awake", False):
+            # A scoped power request expires when this process exits. The
+            # display may turn off normally; system power settings are unchanged.
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
         while time.time() < cutoff:
             for name, cwd, app, port in services:
                 if name in children and children[name].poll() is None:
@@ -93,6 +99,7 @@ def serve(config):
                 start("tunnel",[config["cloudflared"],"tunnel","--no-autoupdate","--protocol","http2",
                                 "--url",local(api_port),"--logfile",str(tunnel_log)],state)
                 published = None
+                missed_health_checks = 0
             if not published:
                 with tunnel_log.open(encoding="utf-8",errors="replace") as log:
                     found = PUBLIC.search(log.read(262144))
@@ -104,8 +111,18 @@ def serve(config):
                     except (subprocess.SubprocessError, OSError) as exc:
                         failures += 1
                         LOG.warning("Не удалось обновить адрес стенда (%d): %s", failures,type(exc).__name__)
+            elif healthy(published+"/health"):
+                missed_health_checks = 0
+            else:
+                missed_health_checks += 1
+                if missed_health_checks >= 3 and healthy(local(api_port)+"/health"):
+                    LOG.warning("Три внешние проверки подряд не прошли. Восстанавливается HTTPS-туннель.")
+                    children["tunnel"].terminate()
+                    children["tunnel"].wait(timeout=15)
             time.sleep(10 if not published else 30)
     finally:
+        if os.name == "nt" and config.get("keep_awake", False):
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
         for child in children.values():
             if child.poll() is None:
                 child.terminate()

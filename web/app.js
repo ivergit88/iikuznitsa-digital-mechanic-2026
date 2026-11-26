@@ -92,7 +92,11 @@ function showDiagnosis(response) {
   box.append(el("h3",s.hypothesis||s.next_step,"headline"));
   if(s.observation) box.append(el("p",s.observation,"detail"));
   if(s.hypothesis){box.append(el("h3","Что проверить первым"),el("p",s.next_step,"action"));}
-  box.append(refs(s.evidence));
+  if(s.specification) {
+    headingAndText(box,"Норматив двигателя",s.specification.specification);
+    box.append(refs([s.specification]));
+  }
+  box.append(refs(s.evidence.filter(e=>!e.specification)));
   if(s.procedure){
     const details=el("details");details.append(el("summary","Порядок проверки по руководству"),
       el("p",s.procedure.answer,"detail"),refs([s.procedure]));box.append(details);

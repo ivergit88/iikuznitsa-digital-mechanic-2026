@@ -33,6 +33,7 @@ class RetrievalCase:
     expected_source_type: str | None = None
     expected_pdf_marker: str | None = None
     note: str = ""
+    expected_pdf_sha256: str | None = None
 
 
 CASES = (
@@ -40,6 +41,10 @@ CASES = (
                   "236-3902150-Б РЭ", 53, "pdf_text", "ранний впрыск топлива", "Связь симптома и причины из таблицы неисправностей."),
     RetrievalCase("P236-2", "ЯМЗ-236М2", "как проверить угол опережения впрыска топлива по меткам",
                   "236.01.01 РК", 257, "pdf_text", "установочному углу", "Физическая страница с процедурой; не задаёт численную погрешность."),
+    RetrievalCase("P236-3", "ЯМЗ-236М2", "Какое номинальное установочное значение угла опережения впрыска для ЯМЗ-236М2?",
+                  "236-3902150-Б РЭ", 8, "manual_visual_table", "15°",
+                  "Первое значение строки таблицы относится к ЯМЗ-236М2; в этой строке численный допуск не приведен.",
+                  "4268a9519e02a668a826fe6d154de0360f6767015868ca2de7410ba570d73dd1"),
     RetrievalCase("P536-1", "ЯМЗ-536", "топливная система аккумуляторного типа Common Rail System CRS",
                   "536.3902150 РЭ", 126, "pdf_text", "Common Rail System (CRS)", "Описание архитектуры системы Common Rail, не ремонтная инструкция."),
     RetrievalCase("P536-2", "ЯМЗ-536", "регулировка тепловых зазоров в приводе клапанов впускные выпускные",
@@ -91,8 +96,12 @@ def run_retrieval(manuals: Manuals) -> tuple[list[dict], dict]:
                 {"manual": hit["manual"], "pdf_page": hit["pdf_page"],
                  "source_type": hit.get("source_type", "unspecified"),
                  "has_answer": bool(hit.get("answer")),
+                 "answer": hit.get("answer"),
                  "has_operation": bool(hit.get("operation")),
-                 "quote": hit["quote"][:360]}
+                 "quote": hit["quote"][:360],
+                 **({"source_fingerprint": hit.get("source_fingerprint"),
+                     "specification_data": hit.get("specification_data")}
+                    if hit.get("source_type") == "manual_visual_table" else {})}
                 for hit in hits
             ],
             "expected_page_found_in_top5": expected is not None if positive else None,
@@ -175,15 +184,40 @@ def verify_physical_pages(manuals: Manuals, rows: list[dict]) -> list[dict]:
             result.append({"case_id": row["case_id"], "physical_page_valid": False, "reason": "expected page not retrieved"})
             continue
         path = manuals.path_for(hit["manual"])
+        actual_sha256 = None
+        specification = next((item for item in row["top5"]
+                              if item["pdf_page"] == page and row["expected_manual_contains"] in item["manual"]), {})
         with pymupdf.open(path) as pdf:
             valid_number = 1 <= page <= len(pdf)
             text = pdf[page - 1].get_text("text") if valid_number else ""
+        if row.get("expected_pdf_sha256"):
+            import hashlib
+            actual_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         marker_ok = True
         if hit["source_type"] == "manual_visual_transcription":
             marker_ok = bool(re.search(r"рис\.?\s*9", text or "", re.IGNORECASE))
-        normalized_text = " ".join((text or "").split())
-        expected_marker = " ".join((row["expected_pdf_marker"] or "").split())
-        marker_ok = marker_ok and bool(expected_marker) and expected_marker.casefold() in normalized_text.casefold()
+        elif hit["source_type"] == "manual_visual_table":
+            spec = specification.get("specification_data") or {}
+            answer = specification.get("answer") or ""
+            marker_ok = (
+                page == 8
+                and actual_sha256 == row.get("expected_pdf_sha256")
+                and specification.get("source_fingerprint") == actual_sha256
+                and spec == {
+                    "parameter": "Установочный угол опережения впрыска",
+                    "unit": "градусы",
+                    "value": 15,
+                    "qualifier": "номинальный",
+                    "engine": row["engine"],
+                }
+                and "15°" in specification.get("quote", "")
+                and "15°" in answer
+                and not any(term in answer.casefold() for term in ("допуск", "погрешность", "отклонение"))
+            )
+        else:
+            normalized_text = " ".join((text or "").split())
+            expected_marker = " ".join((row["expected_pdf_marker"] or "").split())
+            marker_ok = bool(expected_marker) and expected_marker.casefold() in normalized_text.casefold()
         result.append({
             "case_id": row["case_id"],
             "manual": hit["manual"],
@@ -192,7 +226,10 @@ def verify_physical_pages(manuals: Manuals, rows: list[dict]) -> list[dict]:
             "pdf_text_characters": len(text or ""),
             "source_marker_valid": marker_ok,
             "expected_pdf_marker": row["expected_pdf_marker"],
+            "pdf_sha256": actual_sha256,
             "source_type": hit["source_type"],
+            "verification_basis": ("Pinned original PDF SHA-256 and structured row citation; table values visually checked against engine-spec8.png"
+                                   if hit["source_type"] == "manual_visual_table" else None),
         })
     return result
 
@@ -278,6 +315,10 @@ def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
             expected_session = expected[(vehicle_id, session_id)]
             diagnostic = result["diagnostic"]
             summary = result["summary"]
+            p8_citations = [item for item in summary.get("evidence", [])
+                            if item.get("manual") == "236-3902150-Б РЭ (2010, 172 стр.)"
+                            and item.get("pdf_page") == 8]
+            p8_citation = p8_citations[0] if len(p8_citations) == 1 else None
             state_matches = all(diagnostic.get(key) == expected_session[key] for key in (
                 "vehicle_id", "session_id", "status", "anomaly_type", "signal_quality",
                 "anomaly_score", "confidence",
@@ -297,6 +338,14 @@ def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
                 "expected_can_draft": should_draft,
                 "draft_gate_matches_expected": summary["can_draft"] == should_draft,
                 "evidence_count": len(summary.get("evidence", [])),
+                "yamz236_p8_citation_count": len(p8_citations),
+                "yamz236_p8_citation_valid": bool(
+                    p8_citation
+                    and p8_citation.get("source_type") == "manual_visual_table"
+                    and p8_citation.get("engines") == ["ЯМЗ-236М2"]
+                    and "15°" in p8_citation.get("quote", "")
+                    and p8_citation.get("specification_data", {}).get("value") == 15
+                ),
                 "evidence_engine_scoped": evidence_scoped,
                 "prompt_text_clean": prompt_text_clean,
                 "physical_page_routes": source_images,
@@ -326,6 +375,31 @@ def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
     return rows
 
 
+def summarize_live_checks(rows: list[dict]) -> dict:
+    diagnoses = [row for row in rows if "vehicle_id" in row]
+    guards = {row.get("case_id"): row for row in rows if "case_id" in row}
+    routes = [route for row in diagnoses for route in row["physical_page_routes"]]
+    p8 = next((row for row in diagnoses
+               if row["vehicle_id"] == "M333YK47" and row["session_id"] == "S-0005"), {})
+    guard_checks = (
+        guards.get("LIVE-TRAVEL-GUARD", {}).get("mode") == "guard",
+        guards.get("LIVE-FOREIGN-ENGINE", {}).get("mode") == "scope",
+        guards.get("LIVE-NO-RETRIEVAL", {}).get("mode") == "search",
+    )
+    return {
+        "diagnostic_pairs_match_official_ml": sum(bool(row["status_matches_official_ml"]) for row in diagnoses),
+        "diagnostic_pair_denominator": len(diagnoses),
+        "draft_gates_match_expected": sum(bool(row["draft_gate_matches_expected"]) for row in diagnoses),
+        "draft_gate_denominator": len(diagnoses),
+        "physical_page_png_citations": sum(route["status_code"] == 200 and route["is_png"] for route in routes),
+        "physical_page_citation_denominator": len(routes),
+        "yamz236_p8_citations_in_s1": p8.get("yamz236_p8_citation_count", 0),
+        "yamz236_p8_citation_denominator": 1,
+        "guard_branches_pass": sum(guard_checks),
+        "guard_branch_denominator": len(guard_checks),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--materials", type=Path, default=Path(os.getenv("MATERIALS_DIR", _MATERIALS_DEFAULT)))
@@ -352,6 +426,7 @@ def main() -> int:
         args.runtime.mkdir(parents=True, exist_ok=True)
     model = run_model_checks(manuals, args.runtime, set(args.model_case) if args.model_case else None) if args.run_model else []
     live = run_live_application_checks(args.live_url, args.mock_data) if args.live_url else []
+    live_metrics = summarize_live_checks(live) if live else {}
     report = {
         "scope": "Small, hand-selected, transparent case set; not a hidden test set and not a statistically representative sample.",
         "metrics": metrics,
@@ -360,6 +435,7 @@ def main() -> int:
         "actual_mock_diagnostic_checks": diagnostics,
         "model_selection_checks": model,
         "live_application_checks": live,
+        "live_metrics": live_metrics,
     }
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:
@@ -367,10 +443,12 @@ def main() -> int:
         args.output.write_text(rendered + "\n", encoding="utf-8")
     print(json.dumps({"metrics": metrics, "diagnostics": diagnostics, "physical_page_checks": physical,
                       "model_selection_checks": model, "live_application_checks": live,
+                      "live_metrics": live_metrics,
                       "output": str(args.output) if args.output else None},
                      ensure_ascii=False, indent=2))
     failed = metrics["loaded_original_pdfs"] != 6
     failed |= metrics["positive_expected_page_in_top5"] != metrics["positive_expected_page_denominator"]
+    failed |= metrics["positive_expected_source_type"] != metrics["positive_queries"]
     failed |= metrics["engine_scope_pass"] != metrics["engine_scope_denominator"]
     failed |= metrics["abstained_with_empty_top5"] != metrics["abstention_denominator"]
     failed |= any(not row.get("physical_page_valid", False) or not row.get("source_marker_valid", False) for row in physical)
@@ -380,8 +458,13 @@ def main() -> int:
         failed |= len(live_diagnoses) != 8
         failed |= any(not row["status_matches_official_ml"] or not row["draft_gate_matches_expected"]
                       or not row["evidence_engine_scoped"] or not row["prompt_text_clean"] for row in live_diagnoses)
+        p8_live = next((row for row in live_diagnoses
+                        if row["vehicle_id"] == "M333YK47" and row["session_id"] == "S-0005"), {})
+        failed |= p8_live.get("yamz236_p8_citation_count") != 1 or not p8_live.get("yamz236_p8_citation_valid")
         failed |= any(item["status_code"] != 200 or not item["is_png"]
                       for row in live_diagnoses for item in row["physical_page_routes"])
+        failed |= sum(len(row["physical_page_routes"]) for row in live_diagnoses) != 11
+        failed |= live_metrics.get("physical_page_png_citations") != live_metrics.get("physical_page_citation_denominator")
         failed |= live_guards.get("LIVE-TRAVEL-GUARD", {}).get("mode") != "guard"
         failed |= live_guards.get("LIVE-FOREIGN-ENGINE", {}).get("mode") != "scope"
         failed |= live_guards.get("LIVE-NO-RETRIEVAL", {}).get("mode") != "search"

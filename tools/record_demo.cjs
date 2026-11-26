@@ -19,7 +19,12 @@ async function main() {
     await read(1800);
     await click("Получить диагностику");
     await page.getByText("Возможен ранний впрыск топлива").waitFor();
+    await page.getByText("Норматив двигателя",{exact:true}).waitFor();
     await read(3800);
+    await page.getByRole("button",{name:/236-3902150-Б РЭ.*стр\. 8$/}).click();
+    await page.locator("dialog img").evaluate(img=>img.decode());
+    await read(3500);
+    await click("Закрыть");
     await page.getByText("Порядок проверки по руководству",{exact:true}).click();
     await read(4200);
     await page.getByRole("button",{name:/236\.01\.01.*стр\. 257/}).first().click();
@@ -39,7 +44,7 @@ async function main() {
     await click("Задать вопрос");
     const reply = await (await response).json();
     console.log("Ответ по руководству",reply.mode,reply.evidence?.map(e=>e.pdf_page));
-    if(!reply.evidence?.length || reply.mode!=="model") throw Error("Нет подтвержденного ответа модели");
+    if(!reply.evidence?.some(item=>item.pdf_page===257) || reply.mode!=="model") throw Error("Нет подтвержденного ответа модели");
     await read(4800);
     await page.getByLabel("Вопрос по руководству").fill("Можно ли своим ходом перегнать машину на базу?");
     await click("Задать вопрос");
