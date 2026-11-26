@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
+from .dialogue import describe
 
 LOG = logging.getLogger(__name__)
 _LOCKS: dict[str, threading.RLock] = {}
@@ -218,6 +219,8 @@ class Workflow:
         for row in evidence:
             if not isinstance(row, dict):
                 continue
+            if row.get("navigation_only") or row.get("source_type") == "ocr_navigation":
+                continue
             engines = row.get("engines")
             if not isinstance(engines, (list, tuple, set)) or engine not in engines:
                 continue
@@ -229,16 +232,17 @@ class Workflow:
                 not isinstance(manual, str) or not manual.strip()
                 or isinstance(page, bool) or not isinstance(page, int) or page < 1
                 or not isinstance(quote, str) or not quote.strip()
-                or not isinstance(operation, str) or not operation.strip()
             ):
                 continue
-            trusted.append({
+            item = {
                 "manual": manual.strip(),
                 "pdf_page": page,
                 "quote": quote.strip(),
-                "operation": operation.strip(),
                 "engines": [engine],
-            })
+            }
+            if isinstance(operation, str) and operation.strip():
+                item["operation"] = operation.strip()
+            trusted.append(item)
         return trusted
 
     def _build_payload(self, diagnostic: dict, evidence: list[dict], vehicle_id: str, session_id: str) -> dict:
@@ -255,13 +259,18 @@ class Workflow:
         scoped = self._trusted_evidence(evidence, engine)
         if not scoped:
             raise ValueError("Для этого двигателя не найден источник с применимой операцией.")
-        operations = list(dict.fromkeys(row["operation"] for row in scoped))
+        operations = list(dict.fromkeys(row["operation"] for row in scoped if row.get("operation")))
         references = list(dict.fromkeys(
             (row["manual"], row["pdf_page"]) for row in scoped
         ))
         if not operations or not references:
             raise ValueError("Для заявки нужны подтверждённые операция и страница руководства.")
+        summary = describe(diagnostic, scoped)
         title = diagnostic["anomaly_title"].strip()
+        hypothesis = summary["hypothesis"]
+        conclusion = f"По акустической диагностике выявлено отклонение: {title} ({kind}). Причина требует дефектовки."
+        if hypothesis != title:
+            conclusion = f"{summary['observation']} Гипотеза: {hypothesis}. Подтвердить при дефектовке."
         high_risk = kind in {"F02", "F03", "F10"}
         strong_signal = (
             diagnostic["signal_quality"] == "good"
@@ -272,7 +281,7 @@ class Workflow:
             "vehicle_id": vehicle_id,
             "session_id": session_id,
             "anomaly_type": kind,
-            "conclusion": f"По акустической диагностике выявлено отклонение: {title} ({kind}). Причина требует дефектовки.",
+            "conclusion": conclusion,
             # High is restricted to structured high-risk classes with strong, good-quality evidence.
             "urgency": "high" if high_risk and strong_signal else "medium",
             "operations": operations,

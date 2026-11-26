@@ -27,3 +27,7 @@ def test_other_engine_in_question_requires_explicit_switch():
     assert foreign_engine("ЯМЗ-236М2", "Какой зазор у ЯМЗ-536?")
     assert foreign_engine("ЗМЗ-40904.10", "а у ЗМЗ 40905.10?")
     assert not foreign_engine("ЯМЗ-236М2", "угол для ЯМЗ 236М2?")
+    assert foreign_engine("ЯМЗ-236М2", "А на ЯМЗ-238М2 он такой же?")
+    assert foreign_engine("ЯМЗ-536", "момент на ЯМЗ-53642?")
+    assert foreign_engine("ЗМЗ-40904.10", "А на 40905.10?")
+    assert not foreign_engine("ЯМЗ-536", "где смотреть масло на ЯМЗ 536?")

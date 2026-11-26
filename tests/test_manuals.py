@@ -50,6 +50,7 @@ def manual_sources(tmp_path):
             "Пониженное давление масла в системе смазки. Неисправен манометр - заменить исправным.",
     })
     make_pdf(tmp_path / YAMZ236_RK, {
+        10: "ТЕСТОВЫЙ НЕВЕРИФИЦИРОВАННЫЙ ФРАГМЕНТ: момент затяжки крышек коренных подшипников 999 Нм.",
         255: "5.12 Установка топливного насоса высокого давления и "
              "регулирование угла опережения впрыска топлива.",
         256: "Рисунок 5.4 - Установка топливного насоса высокого давления.",
@@ -74,6 +75,7 @@ def manual_sources(tmp_path):
              "нарушение контактов в системе зажигания устранить; нагар на свече заменить; "
              "неисправную свечу заменить; проверить катушку зажигания и разъем форсунки.",
     })
+    (tmp_path / "manual-ocr.jsonl").write_text("", encoding="utf-8")
     return tmp_path
 
 
@@ -97,6 +99,48 @@ def test_search_is_scoped_to_exact_engine_and_abstains_on_no_match(manual_source
     assert manuals.search("ЯМЗ-236М2", "unrelated absent phrase") == []
     assert manuals.search("unknown engine", "масло") == []
     assert manuals.search("ЯМЗ-236М2", "впрыск", limit=0) == []
+
+
+@pytest.mark.parametrize("query", [
+    "В гараже при стуке двигателя ищу причину раннего впрыска топлива",
+    "Где проверить подачу топлива при раннем впрыскивании двигателя?",
+])
+def test_search_handles_russian_inflections_in_garage_paraphrase(manual_sources, tmp_path, query):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", query)
+
+    assert hits
+    assert hits[0]["manual"] == "236-3902150-Б РЭ (2010, 172 стр.)"
+    assert hits[0]["pdf_page"] == 53
+    assert "ранний впрыск топлива" in hits[0]["quote"].casefold()
+    assert "operation" not in hits[0]
+    assert manuals.search("ЯМЗ-236М2", "В гараже слышал совсем другой звук") == []
+
+
+def test_bearing_cap_torque_requires_dedicated_verified_page_and_never_falls_back(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    # The synthetic text index deliberately contains a numeric decoy, but the
+    # dedicated verifier rejects this short/non-original manual by page count.
+    assert manuals.search("ЯМЗ-236М2", "Какой момент затяжки крышек коренных подшипников?") == []
+    assert manuals.search("ЯМЗ-236М2", "Какой момент затяжки крышек коренных подшипников?", limit=0) == []
+
+
+def test_bearing_cap_answer_is_returned_from_dedicated_handler(manual_sources, tmp_path, monkeypatch):
+    from mechanic import torque
+
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+    expected = {
+        "manual": "236.01.01 РК (2014, 287 стр.)", "pdf_page": 286,
+        "engines": ["ЯМЗ-236М2"], "quote": "проверенная таблица",
+        "answer": "проверенное значение", "source_type": "manual_table",
+    }
+    monkeypatch.setattr(torque, "bearing_cap_answer", lambda engine, question, materials: expected)
+
+    result = manuals.search("ЯМЗ-236М2", "Какой момент затяжки крышек коренных подшипников?")
+
+    assert result == [expected]
 
 
 def test_diagnostic_evidence_has_curated_f08_pages_and_operations(manual_sources, tmp_path):

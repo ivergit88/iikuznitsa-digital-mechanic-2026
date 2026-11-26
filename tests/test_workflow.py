@@ -118,6 +118,16 @@ def anomalous_flow(flow_env):
     return flow, generation, diagnostic
 
 
+def test_ticket_keeps_hypothesis_and_page_for_the_observation(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    proof = {"engines":["ЯМЗ-236М2"], "manual":"РЭ", "pdf_page":53,
+             "source_type":"pdf_text", "quote":"Ранний впрыск топлива"}
+    preview = flow.draft(generation, diagnostic, [proof, *evidence()])
+    assert "ранний впрыск" in preview["payload"]["conclusion"].lower()
+    assert {"manual":"РЭ", "pdf_page":53} in preview["payload"]["references"]
+    assert flow.confirm(generation, preview["draft_id"])["ticket_id"].startswith("TKT-")
+
+
 def test_vehicles_and_successful_ticket_use_server_diagnosis_and_manual_evidence(flow_env):
     flow, generation, diagnostic = anomalous_flow(flow_env)
 

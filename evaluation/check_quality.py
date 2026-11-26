@@ -67,10 +67,8 @@ CASES = (
                   note="Не использовать руководство ЗМЗ для ЯМЗ-536."),
 )
 
-_MOCK_DEFAULT = Path(
-    r"D:\iikuznitsa-preflight-2026\official-materials\verified-mocks\neurodvs_hackathon_mock_2026-11-16"
-)
-_MATERIALS_DEFAULT = Path(r"D:\iikuznitsa-preflight-2026\official-materials")
+_MATERIALS_DEFAULT = Path(os.getenv("MATERIALS_DIR", ROOT / "materials"))
+_MOCK_DEFAULT = _MATERIALS_DEFAULT / "verified-mocks" / "neurodvs_hackathon_mock_2026-11-16"
 
 
 def _expected_hit(case: RetrievalCase, hits: list[dict]) -> dict | None:
@@ -351,8 +349,8 @@ def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
                 "physical_page_routes": source_images,
                 "observation": displayed_observation,
             })
-        # These branches deliberately return before model selection, so the live
-        # pass does not consume the shared local model slot or paid API tokens.
+        # Travel and engine mismatch are server-side checks. The unsupported
+        # free question exercises the same model router as the live chat.
         gen = client.post("/api/select", json={"vehicle_id": "M333YK47", "session_id": "S-0005"}).json()["generation"]
         travel = client.post("/api/ask", json={"generation": gen, "question": "Можно ли перегнать машину своим ходом?"})
         travel.raise_for_status()
@@ -409,7 +407,7 @@ def main() -> int:
     parser.add_argument("--model-case", action="append", choices=("M-ANGLE", "M-SPARK", "M-ABSTAIN"),
                         help="With --run-model, restrict calls to one or more named cases (repeat flag).")
     parser.add_argument("--live-url", type=str, default=os.getenv("LIVE_MECHANIC_URL"),
-                        help="Optional running application URL; sends no ticket and no model-selection request.")
+                        help="Running application URL; checks guardrails and one free question without sending a ticket.")
     parser.add_argument("--runtime", type=Path, default=Path(os.getenv("STATE_DIR", ROOT / "var")))
     parser.add_argument("--output", type=Path, help="Optional JSON output path.")
     args = parser.parse_args()
@@ -463,7 +461,12 @@ def main() -> int:
         failed |= p8_live.get("yamz236_p8_citation_count") != 1 or not p8_live.get("yamz236_p8_citation_valid")
         failed |= any(item["status_code"] != 200 or not item["is_png"]
                       for row in live_diagnoses for item in row["physical_page_routes"])
-        failed |= sum(len(row["physical_page_routes"]) for row in live_diagnoses) != 11
+        # The weak S-0117 still blocks dispatch, but now has an inspection
+        # source on the carburetor page. Keep an independent per-case baseline.
+        page_counts = {"S-0005":6,"S-0001":0,"S-0003":0,"S-0148":2,
+                       "S-0117":1,"S-0043":2,"S-0113":0,"S-0195":1}
+        failed |= any(len(row["physical_page_routes"]) != page_counts[row["session_id"]]
+                      for row in live_diagnoses)
         failed |= live_metrics.get("physical_page_png_citations") != live_metrics.get("physical_page_citation_denominator")
         failed |= live_guards.get("LIVE-TRAVEL-GUARD", {}).get("mode") != "guard"
         failed |= live_guards.get("LIVE-FOREIGN-ENGINE", {}).get("mode") != "scope"

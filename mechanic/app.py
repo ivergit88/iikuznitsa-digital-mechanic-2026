@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import threading
 import time
@@ -14,9 +15,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import pymupdf
+from starlette.concurrency import run_in_threadpool
 
-from .dialogue import describe, foreign_engine, question_kind, rank_with_model
+from .dialogue import context_passages, describe, foreign_engine, plan_turn, question_kind, requires_table_check
 from .manuals import Manuals
+from .plate import MAX_UPLOAD, read_plate
 from .workflow import Workflow
 
 
@@ -75,6 +78,8 @@ class Room:
         self.fleet = {v["vehicle_id"]: v for v in self.flow.vehicles()}
         self.generation = None
         self.vehicle = None
+        self.session_id = None
+        self.last_manual = None
         self.diagnostic = None
         self.evidence = []
         self.lock = threading.RLock()
@@ -100,7 +105,10 @@ async def browser_boundary(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and urlsplit(origin).netloc != request.headers.get("host"):
             return JSONResponse({"detail":"Запрос должен исходить из рабочего места механика."}, status_code=403)
-        if not request.headers.get("content-type","").lower().startswith("application/json"):
+        content_type = request.headers.get("content-type","").split(";",1)[0].lower()
+        if request.url.path == "/api/plate-read" and content_type not in {"image/png","image/jpeg"}:
+            return JSONResponse({"detail":"Выберите фотографию JPEG или PNG."}, status_code=415)
+        if request.url.path != "/api/plate-read" and content_type != "application/json":
             return JSONResponse({"detail":"Ожидаются данные JSON."}, status_code=415)
     response = await call_next(request)
     if request.url.path.startswith("/api/"):
@@ -166,6 +174,17 @@ def receipts(request: Request, response: Response):
         return current.flow.receipts(current.vehicle["vehicle_id"]) if current.vehicle else []
 
 
+@app.post("/api/plate-read")
+async def plate_read(request: Request, response: Response):
+    current = room(request, response)
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_UPLOAD:
+            raise HTTPException(413, "Уменьшите фотографию до 5 МБ.")
+        data.extend(chunk)
+    return await run_in_threadpool(read_plate, bytes(data), current.fleet.values())
+
+
 @app.post("/api/select")
 def select(body: Pair, request: Request, response: Response):
     current = room(request,response)
@@ -173,6 +192,8 @@ def select(body: Pair, request: Request, response: Response):
         generation = current.flow.select(body.vehicle_id,body.session_id)
         current.generation = generation
         current.vehicle = current.fleet[body.vehicle_id]
+        current.session_id = body.session_id
+        current.last_manual = None
         current.diagnostic = None
         current.evidence = []
         return {"generation":generation}
@@ -220,6 +241,43 @@ def confirm(body: Confirmation, request: Request, response: Response):
         return current.flow.confirm(body.generation,body.draft_id)
 
 
+def history_answer(current):
+    sessions = sorted(current.vehicle["sessions"], key=lambda row:row["checked_at"])
+    index = next(i for i, row in enumerate(sessions) if row["session_id"] == current.session_id)
+    statuses = {"normal":"норма", "anomaly":"отклонение", "check_failed":"повторить запись"}
+    history = []
+    for row in sessions[:index + 1]:
+        score = row.get("anomaly_score")
+        value = f", оценка отклонения {score:.2f}".replace(".", ",") if score is not None else ""
+        history.append(f"{row['checked_at'][:10]} · {row['session_id']} - {statuses[row['status']]}{value}")
+    comparison = "Это первая проверка в истории машины."
+    if index:
+        previous, selected = sessions[index - 1:index + 1]
+        if previous.get("anomaly_score") is not None and selected.get("anomaly_score") is not None:
+            comparison = (f"Предыдущая оценка отклонения - {previous['anomaly_score']:.2f}, "
+                          f"текущая - {selected['anomaly_score']:.2f}.").replace(".", ",").rstrip(",") + "."
+        else:
+            comparison = "Сравнение оценок недоступно: у одной из двух записей нет оценки."
+    sent = current.flow.receipts(current.vehicle["vehicle_id"])
+    receipts = [f"{r['session_id']} - {r.get('ticket_id') or 'результат отправки уточняется'}" for r in sent]
+    parts = [comparison, "Проверки до выбранного замера включительно", *history]
+    if receipts:
+        parts.extend(["Заявки этого рабочего места", *receipts])
+    return {"text":"\n".join(parts), "evidence":[], "mode":"history"}
+
+
+TRAVEL_ANSWER = {"text":"Данных для разрешения перегона своим ходом недостаточно. Согласуйте решение со специалистом ОТК.", "evidence":[], "mode":"guard"}
+
+
+def scan_pages(engine, question):
+    hits = library().search_ocr_pages(engine, question, limit=2)
+    if hits:
+        return {"text":"На сканах найдены похожие подписи. Сверьте обозначение и модификацию по оригиналу. "
+                       "Распознанная подпись служит для поиска страницы.",
+                "evidence":hits, "mode":"ocr_navigation"}
+    return None
+
+
 @app.post("/api/ask")
 def ask(body: Question, request: Request, response: Response):
     current = room(request,response)
@@ -228,29 +286,58 @@ def ask(body: Question, request: Request, response: Response):
         engine = current.vehicle["engine_model"]
         if foreign_engine(engine, body.question):
             return {"text":f"Сейчас выбрана машина с двигателем {engine}. Для вопроса по другой модификации выберите соответствующую машину.", "evidence":[], "mode":"scope"}
-        kind = question_kind(body.question)
+        if question_kind(body.question) == "travel":
+            return TRAVEL_ANSWER
+        diagnostic = current.diagnostic or {}
+        context = {"машина":current.vehicle["vehicle_id"], "замер":current.session_id,
+                   "статус":diagnostic.get("status"), "признак":diagnostic.get("anomaly_title")}
+        prior = current.last_manual
+        found = context_passages(body.question, diagnostic, current.evidence)
+    if not found:
+        found = library().search(engine,body.question,limit=5)
+    image_request = re.search(r"черт[её]ж|рисунок|схем[ауы]", body.question, flags=re.I)
+    if image_request and not any(row.get("answer") or row.get("source_type") == "manual_visual_transcription" for row in found):
+        # Search the part designation without conversational words when the
+        # mechanic explicitly asks to locate its original drawing.
+        designation = re.search(r"\b\d{3,5}[-.]\d{4,8}(?:-[А-ЯA-Z0-9]+)?\b", body.question, flags=re.I)
+        navigation = scan_pages(engine, designation[0] if designation else body.question)
+        if navigation and designation:
+            wanted = designation[0].casefold()
+            navigation["evidence"] = [item for item in navigation["evidence"] if wanted in item["quote"].casefold()]
+        if navigation and navigation["evidence"]:
+            return navigation
+    if prior and len(body.question.split()) <= 6:
+        context["прошлый_вопрос"] = prior["question"]
+        if not found:
+            found = library().search(engine, prior["question"] + " " + body.question, limit=5)
+    kind, answer, mode = plan_turn(body.question, engine, found, context, RUNTIME)
+    with current.lock:
+        current.check(body.generation)
+        if kind == "travel":
+            return TRAVEL_ANSWER
         if kind == "diagnose":
             return {"kind":"diagnosis", **diagnose(current,body.generation)}
         if kind == "draft":
             return {"kind":"draft", **draft(current,body.generation)}
         if kind == "history":
-            sessions = current.vehicle["sessions"]
-            statuses = {"normal":"норма","anomaly":"отклонение","check_failed":"повторить запись"}
-            history = [f"{s['session_id']} - {statuses.get(s['status'],s['status'])}" for s in sessions]
-            sent = current.flow.receipts(current.vehicle["vehicle_id"])
-            history.extend(f"{r['session_id']} - {r.get('ticket_id') or r['state']}" for r in sent)
-            return {"text":"Проверки и заявки этой машины\n"+"\n".join(history), "evidence":[]}
-    found = library().search(engine,body.question,limit=5)
-    if kind == "travel":
-        return {"text":"Данных для разрешения перегона своим ходом недостаточно. Согласуйте решение со специалистом ОТК.", "evidence":[], "mode":"guard"}
-    answer, mode = rank_with_model(body.question,engine,found,RUNTIME)
-    if answer:
-        return {"text":answer.get("answer") or answer["quote"], "evidence":[answer], "mode":mode}
-    message = "В руководстве выбранного двигателя подтвержденный ответ не найден. Уточните узел и условия проверки."
+            return history_answer(current)
+        if answer:
+            if requires_table_check(body.question, answer):
+                return {"text":"Нашел страницу по этому узлу. Точное значение для выбранной модификации "
+                               "требует сверки строки, единиц и условий в оригинале.",
+                        "mode":"page_review","evidence":[answer]}
+            current.last_manual = {"question":body.question}
+            return {"text":answer.get("answer") or ("Фрагмент руководства: " + answer["quote"]),
+                    "evidence":[answer], "mode":mode}
+    message = "В руководстве этого двигателя подтвержденный ответ не найден. Уточните узел и условия. Если отклонение сохраняется, рекомендуется дефектовка."
     if mode in {"unavailable","busy"}:
-        message = "Модель занята или недоступна. Ниже найденные страницы для ручной сверки."
-        return {"text":message, "evidence":found[:2], "mode":mode}
-    return {"text":message, "evidence":[], "mode":mode}
+        message = "Модель занята или недоступна. Попробуйте повторить вопрос."
+        if found:
+            return {"text":message + " Найденные страницы можно проверить вручную.", "evidence":found[:2], "mode":mode}
+    navigation = scan_pages(engine, body.question)
+    if navigation:
+        return navigation
+    return {"text":message, "evidence":[], "mode":"search" if not found else mode}
 
 
 @app.get("/manual/page")

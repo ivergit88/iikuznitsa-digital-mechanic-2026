@@ -30,9 +30,38 @@ _CATALOG = (
 _ENGINE_SET = frozenset(engine for _, _, engines in _CATALOG for engine in engines)
 _MANUAL_BY_ID = {manual: (filename, engines) for manual, filename, engines in _CATALOG}
 _SCHEMA_VERSION = "1"
+_OCR_SCHEMA_VERSION = "2"
+_OCR_SIDECAR_SCHEMA = "manual-ocr-page-v1"
+_OCR_MAX_TEXT_CHARS = 8000
+_OCR_EXCLUDED_PAGES = frozenset({
+    ("ЯМЗ_236_руководство по РЕМОНТУ.pdf", 272),  # OCR text is not reliable enough for navigation.
+    ("ЯМЗ_236_руководство по РЕМОНТУ.pdf", 273),  # Table applies to ЯМЗ-238М2 / ЯМЗ-238ВМ only.
+    ("ЯМЗ_236_руководство по РЕМОНТУ.pdf", 278),  # Table applies to ЯМЗ-238КМ2 / ЯМЗ-238ГМ2 only.
+})
 _TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 _SPACE = re.compile(r"\s+")
 _STOPWORDS = frozenset(("как", "ли", "в", "во", "на", "по", "при", "для", "с", "со", "и", "или", "а", "к", "из", "о", "об", "это", "что"))
+_OCR_TABLE_ID = re.compile(r"таблиц[аы]?\s*(\d+(?:[.,]\d+)?)", re.IGNORECASE)
+_OCR_MODEL_SUFFIXES = frozenset((
+    "236м2", "236гм2", "238м2", "238ам2", "238вм", "238гм2", "238км2",
+    "536", "5361", "5362", "5363", "5364", "523410", "4090410", "4090510",
+))
+_OCR_ENGINE_MODELS = {
+    "ЯМЗ-236М2": frozenset(("236м2",)),
+    "ЯМЗ-536": frozenset(("536", "5361", "5362", "5363", "5364")),
+    "ЗМЗ-5234.10": frozenset(("523410",)),
+    "ЗМЗ-40904.10": frozenset(("4090410",)),
+    "ЗМЗ-40905.10": frozenset(("4090510",)),
+}
+_RU_SUFFIXES = tuple(sorted((
+    "иями", "ями", "ами", "иях", "ах", "ях", "ого", "его", "ому", "ему",
+    "ыми", "ими", "ее", "ие", "ые", "ая", "яя", "ое", "ей", "ий", "ый",
+    "ой", "ую", "юю", "ам", "ям", "ов", "ев", "ом", "ем", "ах", "ях",
+    "а", "я", "ы", "и", "е", "о", "у", "ю", "ь", "ть", "ить", "ать",
+    "ять", "овать", "евать", "ывать", "ивать", "ание", "ение", "ивание", "ивании",
+), key=len, reverse=True))
+_CYRILLIC_ONLY = re.compile(r"^[а-яё]+$", re.IGNORECASE)
+_DOUBLE_FINAL = frozenset("нтслрм")
 
 # This is a narrowly scoped, verified transcription of Fig. 9. Physical PDF
 # page 17 has a drawing and caption, but its text layer does not contain the
@@ -138,6 +167,9 @@ class Manuals:
         if not self.materials_dir.is_dir():
             raise FileNotFoundError(f"Каталог руководств не найден: {self.materials_dir}")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        state_sidecar = self.db_path.parent / "manual-ocr.jsonl"
+        bundled_sidecar = Path(__file__).resolve().parent / "data" / "manual-ocr.jsonl"
+        self.ocr_sidecar_path = state_sidecar if state_sidecar.is_file() else bundled_sidecar
         self._paths = self._resolve_sources()
         self._ensure_index()
 
@@ -185,8 +217,15 @@ class Manuals:
                 "fts5(manual UNINDEXED, engine UNINDEXED, pdf_page UNINDEXED, text, "
                 "tokenize='unicode61 remove_diacritics 0')"
             )
+            connection.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS manual_ocr_pages USING "
+                "fts5(manual UNINDEXED, engine UNINDEXED, pdf_page UNINDEXED, text, "
+                "ocr_engine UNINDEXED, ocr_version UNINDEXED, ocr_language UNINDEXED, page_scope UNINDEXED, "
+                "tokenize='unicode61 remove_diacritics 0')"
+            )
             values = dict(connection.execute("SELECT key, value FROM manual_state"))
             if values.get("schema") == _SCHEMA_VERSION and values.get("manifest") == manifest:
+                self._ensure_ocr_index(connection)
                 connection.commit()
                 return
 
@@ -217,12 +256,153 @@ class Manuals:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (manifest,),
             )
+            self._ensure_ocr_index(connection)
             connection.commit()
         except Exception:
             connection.rollback()
             raise
         finally:
             connection.close()
+
+    def _ensure_ocr_index(self, connection: sqlite3.Connection) -> None:
+        """Index OCR only in an isolated, explicitly unverified navigation table."""
+        path = self.ocr_sidecar_path
+        if path.is_file():
+            stat = path.stat()
+            with path.open("rb") as source:
+                sidecar_hash = hashlib.file_digest(source, "sha256").hexdigest()
+            manifest = json.dumps({
+                "schema": _OCR_SCHEMA_VERSION,
+                "path": str(path.resolve()),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "sha256": sidecar_hash,
+                "manuals": self._manifest(),
+            }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        else:
+            manifest = json.dumps({
+                "schema": _OCR_SCHEMA_VERSION,
+                "path": str(path.resolve()),
+                "absent": True,
+                "manuals": self._manifest(),
+            }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        previous = connection.execute(
+            "SELECT value FROM manual_state WHERE key='ocr_manifest'"
+        ).fetchone()
+        if previous is not None and previous[0] == manifest:
+            return
+
+        previous_schema = None
+        if previous is not None:
+            try:
+                previous_schema = json.loads(previous[0]).get("schema")
+            except (json.JSONDecodeError, AttributeError):
+                pass
+        if previous_schema != _OCR_SCHEMA_VERSION:
+            connection.execute("DROP TABLE IF EXISTS manual_ocr_pages")
+            connection.execute(
+                "CREATE VIRTUAL TABLE manual_ocr_pages USING "
+                "fts5(manual UNINDEXED, engine UNINDEXED, pdf_page UNINDEXED, text, "
+                "ocr_engine UNINDEXED, ocr_version UNINDEXED, ocr_language UNINDEXED, page_scope UNINDEXED, "
+                "tokenize='unicode61 remove_diacritics 0')"
+            )
+
+        connection.execute("DELETE FROM manual_ocr_pages")
+        if path.is_file():
+            source_hashes: dict[str, str] = {}
+            page_counts = {
+                row[0]: int(row[1]) for row in connection.execute(
+                    "SELECT manual, MAX(CAST(pdf_page AS INTEGER)) FROM manual_pages GROUP BY manual"
+                )
+            }
+            accepted: list[tuple[str, str, int, str, str, str, str, str]] = []
+            seen_pages: set[tuple[str, int]] = set()
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError) as exc:
+                LOG.warning("OCR sidecar cannot be read; OCR navigation is disabled: %s", exc)
+                lines = []
+            for line_number, line in enumerate(lines, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    LOG.warning("Malformed OCR sidecar row %s is ignored", line_number)
+                    continue
+                if not isinstance(record, dict) or record.get("schema") != _OCR_SIDECAR_SCHEMA:
+                    continue
+                manual = record.get("manual")
+                catalog = _MANUAL_BY_ID.get(manual)
+                if catalog is None:
+                    continue
+                expected_file, expected_engines = catalog
+                pdf_file = record.get("pdf_file")
+                if (not isinstance(pdf_file, str) or pdf_file.casefold() != expected_file.casefold()
+                        or record.get("engines") != list(expected_engines)):
+                    continue
+                digest = record.get("pdf_sha256")
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    continue
+                source_path = self._paths.get(manual)
+                if source_path is None or not source_path.is_file():
+                    continue
+                source_key = str(source_path.resolve())
+                actual_digest = source_hashes.get(source_key)
+                if actual_digest is None:
+                    try:
+                        with source_path.open("rb") as source:
+                            actual_digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    except OSError:
+                        continue
+                    source_hashes[source_key] = actual_digest
+                if digest != actual_digest:
+                    LOG.warning("OCR row %s does not match current source PDF and is ignored", line_number)
+                    continue
+                try:
+                    pdf_page = int(record.get("pdf_page"))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if pdf_page < 1 or pdf_page > page_counts.get(manual, 0):
+                    continue
+                if (expected_file, pdf_page) in _OCR_EXCLUDED_PAGES:
+                    continue
+                page_scope = record.get("page_scope", "engine_scoped_page")
+                if page_scope not in ("engine_scoped_page", "cross_variant_page", "cross_variant_family_table"):
+                    continue
+                text = record.get("text")
+                if not isinstance(text, str):
+                    continue
+                text = text.strip()[:_OCR_MAX_TEXT_CHARS]
+                if not text:
+                    continue
+                ocr_engine = record.get("ocr_engine")
+                ocr_version = record.get("ocr_version")
+                ocr_language = record.get("ocr_language")
+                if (not isinstance(ocr_engine, str) or not ocr_engine.strip() or len(ocr_engine) > 80
+                        or not isinstance(ocr_version, str) or not ocr_version.strip() or len(ocr_version) > 80
+                        or ocr_language != "rus+eng"):
+                    continue
+                page_key = (manual, pdf_page)
+                if page_key in seen_pages:
+                    continue
+                seen_pages.add(page_key)
+                for engine in expected_engines:
+                    accepted.append((manual, engine, pdf_page, text, ocr_engine, ocr_version, ocr_language, page_scope))
+            connection.executemany(
+                "INSERT INTO manual_ocr_pages"
+                "(manual, engine, pdf_page, text, ocr_engine, ocr_version, ocr_language, page_scope) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                accepted,
+            )
+            if accepted:
+                LOG.info("Indexed %s unverified OCR pages for navigation", len(accepted))
+        connection.execute(
+            "INSERT INTO manual_state(key, value) VALUES('ocr_manifest', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (manifest,),
+        )
 
     def path_for(self, manual: str) -> Path:
         """Return the source PDF path for an exact section 3 manual identifier."""
@@ -242,6 +422,10 @@ class Manuals:
         if limit <= 0:
             return []
         limit = min(limit, 20)
+        from .torque import bearing_cap_answer, is_bearing_cap_torque_question
+        if is_bearing_cap_torque_question(query):
+            answer = bearing_cap_answer(engine, query, self.materials_dir)
+            return [answer][:limit] if answer is not None else []
         terms = [term for term in _TOKEN.findall(query) if term.casefold() not in _STOPWORDS]
         if not terms:
             return []
@@ -273,6 +457,47 @@ class Manuals:
                 "engines": list(_MANUAL_BY_ID[manual][1]),
                 "source_type": "pdf_text",
             })
+
+        # The native text pass remains authoritative and first-ranked. If it
+        # yields too few pages, try conservative Russian word-form prefixes;
+        # this only affects page discovery and never creates new operations.
+        if len(result) < limit:
+            prefixes = []
+            for term in terms:
+                stem = self._russian_prefix(term)
+                if len(stem) >= 3 and stem.casefold() not in {value.casefold() for value in prefixes}:
+                    prefixes.append(stem)
+            if prefixes:
+                prefix_query = " OR ".join('"' + stem.replace('"', '""') + '"*' for stem in prefixes)
+                existing = {(row["manual"], row["pdf_page"]) for row in result}
+                with closing(self._connect()) as connection:
+                    prefix_rows = connection.execute(
+                        "SELECT manual, pdf_page, text FROM manual_pages "
+                        "WHERE manual_pages MATCH ? AND engine = ? "
+                        "ORDER BY bm25(manual_pages), CAST(pdf_page AS INTEGER) LIMIT ?",
+                        (prefix_query, engine, limit * 5),
+                    ).fetchall()
+                query_stems = {self._russian_prefix(term) for term in terms if len(self._russian_prefix(term)) >= 3}
+                minimum_prefix_coverage = 1 if len(query_stems) == 1 else max(2, (len(query_stems) + 1) // 2)
+                for row in prefix_rows:
+                    key = (row["manual"], int(row["pdf_page"]))
+                    if key in existing:
+                        continue
+                    page_text = row["text"] or ""
+                    page_stems = {self._russian_prefix(token) for token in _TOKEN.findall(page_text)}
+                    if len(page_stems.intersection(query_stems)) < minimum_prefix_coverage:
+                        continue
+                    manual = row["manual"]
+                    result.append({
+                        "manual": manual,
+                        "pdf_page": key[1],
+                        "quote": self._excerpt(page_text, terms),
+                        "engines": list(_MANUAL_BY_ID[manual][1]),
+                        "source_type": "pdf_text",
+                    })
+                    existing.add(key)
+                    if len(result) >= limit:
+                        break
 
         if self._is_yamz236_angle_tolerance_query(engine, query):
             specification = self._yamz236_visual_angle_specification()
@@ -325,6 +550,80 @@ class Manuals:
             ]
         return result[:limit]
 
+    @staticmethod
+    def _russian_prefix(token: str) -> str:
+        """Reduce common Russian inflections to a short page-search prefix."""
+        folded = token.casefold()
+        if not _CYRILLIC_ONLY.fullmatch(folded):
+            return folded
+        stem = folded
+        for suffix in _RU_SUFFIXES:
+            if stem.endswith(suffix) and len(stem) - len(suffix) >= 3:
+                stem = stem[:-len(suffix)]
+                break
+        if len(stem) >= 4 and stem[-1] == stem[-2] and stem[-1] in _DOUBLE_FINAL:
+            stem = stem[:-1]
+        return stem
+
+    def search_ocr_pages(self, engine: str, query: str, limit: int = 5) -> list[dict]:
+        """Find scanned pages for navigation; OCR text is never trusted as a procedure."""
+        if engine not in _ENGINE_SET or not isinstance(query, str):
+            return []
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if limit <= 0:
+            return []
+        limit = min(limit, 20)
+        terms = [term for term in _TOKEN.findall(query) if term.casefold() not in _STOPWORDS]
+        if not terms:
+            return []
+        match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT manual, pdf_page, text, ocr_engine, ocr_version, ocr_language, page_scope "
+                "FROM manual_ocr_pages WHERE manual_ocr_pages MATCH ? AND engine = ? "
+                "ORDER BY bm25(manual_ocr_pages), CAST(pdf_page AS INTEGER) LIMIT ?",
+                (match_query, engine, limit + 1),
+            ).fetchall()
+        minimum_coverage = 1 if len(terms) == 1 else max(2, (len(terms) + 1) // 2)
+        result = []
+        for row in rows:
+            text = row["text"] or ""
+            present_terms = {term.casefold() for term in _TOKEN.findall(text)}
+            if len(present_terms.intersection(term.casefold() for term in terms)) < minimum_coverage:
+                continue
+            compact_query = self._compact_model_text(query)
+            compact_page = self._compact_model_text(text)
+            requested_models = {model for model in _OCR_MODEL_SUFFIXES if model in compact_query}
+            foreign_models = requested_models - _OCR_ENGINE_MODELS.get(engine, frozenset())
+            if any(model not in compact_page for model in foreign_models):
+                continue
+            requested_tables = set(_OCR_TABLE_ID.findall(query.casefold().replace("ё", "е")))
+            page_tables = set(_OCR_TABLE_ID.findall(text.casefold().replace("ё", "е")))
+            if requested_tables and page_tables and requested_tables.isdisjoint(page_tables):
+                continue
+            manual = row["manual"]
+            result.append({
+                "manual": manual,
+                "pdf_page": int(row["pdf_page"]),
+                "quote": self._excerpt(text, terms, max_chars=260),
+                "engines": list(_MANUAL_BY_ID[manual][1]),
+                "source_type": "ocr_navigation",
+                "navigation_only": True,
+                "verified": False,
+                "ocr_engine": row["ocr_engine"],
+                "ocr_version": row["ocr_version"],
+                "ocr_language": row["ocr_language"],
+                "page_scope": row["page_scope"],
+            })
+        return result[:limit]
+
+    @staticmethod
+    def _compact_model_text(value: str) -> str:
+        return "".join(character for character in value.casefold().replace("ё", "е") if character.isalnum())
+
     def diagnostic_evidence(self, engine: str, diagnostic: dict) -> list[dict]:
         """Return a small, symptom-scoped evidence set for verified engine/fault pairs."""
         if not isinstance(diagnostic, dict) or diagnostic.get("status") != "anomaly":
@@ -348,7 +647,8 @@ class Manuals:
         elif engine in ("ЗМЗ-40904.10", "ЗМЗ-40905.10") and diagnostic.get("anomaly_type") == "F12":
             curated_pages = _ZMZ409_F12_PAGES
         else:
-            return []
+            from .inspections import inspection_evidence
+            return inspection_evidence(engine, diagnostic, self._paths)
         evidence = []
         with closing(self._connect()) as connection:
             for manual, page, markers, operation in curated_pages:
