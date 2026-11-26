@@ -1,0 +1,395 @@
+"""Small deterministic retrieval audit against the six released PDF manuals.
+
+This checks lexical evidence retrieval, not the quality of a generative model.
+The optional live-model path is intentionally separate and makes requests only
+when explicitly enabled with --run-model.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pymupdf
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from mechanic.dialogue import describe, safe_observation  # noqa: E402
+from mechanic.manuals import Manuals  # noqa: E402
+
+
+@dataclass(frozen=True)
+class RetrievalCase:
+    case_id: str
+    engine: str
+    question: str
+    expected_manual_contains: str | None = None
+    expected_page: int | None = None
+    expected_source_type: str | None = None
+    expected_pdf_marker: str | None = None
+    note: str = ""
+
+
+CASES = (
+    RetrievalCase("P236-1", "ЯМЗ-236М2", "При стуке двигателя ранний впрыск топлива в цилиндры",
+                  "236-3902150-Б РЭ", 53, "pdf_text", "ранний впрыск топлива", "Связь симптома и причины из таблицы неисправностей."),
+    RetrievalCase("P236-2", "ЯМЗ-236М2", "как проверить угол опережения впрыска топлива по меткам",
+                  "236.01.01 РК", 257, "pdf_text", "установочному углу", "Физическая страница с процедурой; не задаёт численную погрешность."),
+    RetrievalCase("P536-1", "ЯМЗ-536", "топливная система аккумуляторного типа Common Rail System CRS",
+                  "536.3902150 РЭ", 126, "pdf_text", "Common Rail System (CRS)", "Описание архитектуры системы Common Rail, не ремонтная инструкция."),
+    RetrievalCase("P536-2", "ЯМЗ-536", "регулировка тепловых зазоров в приводе клапанов впускные выпускные",
+                  "536.01.02 РК", 411, "pdf_text", "Регулировка тепловых зазоров", "Процедура с диапазонами зазоров; внимательно читать условия и модификацию."),
+    RetrievalCase("P5234-1", "ЗМЗ-5234.10", "двигатель не запускается нет бензина в поплавковой камере карбюратора",
+                  "Двигатели ЗМЗ-5234.10", 52, "pdf_text", "Отсутствие бензина в поплавковой", "Строка таблицы неисправностей и способы проверки топливной системы."),
+    RetrievalCase("P5234-2", "ЗМЗ-5234.10", "порядок затяжки гаек впускной трубы",
+                  "Двигатели ЗМЗ-5234.10", 17, "manual_visual_transcription", "Рис.9", "Расположение чисел проверено по оригинальному рисунку на физической странице 17."),
+    RetrievalCase("P40904-1", "ЗМЗ-40904.10", "параметры проверки датчика указателя давления масла 23.3829010 сопротивление",
+                  "Руководство по эксплуатации", 111, "pdf_text", "Параметры проверки датчика указателя давления масла", "Общий документ; фиксируем модель двигателя из карточки отдельно."),
+    RetrievalCase("P40905-1", "ЗМЗ-40905.10", "параметры проверки датчика указателя давления масла 23.3829010 сопротивление",
+                  "Руководство по эксплуатации", 111, "pdf_text", "Параметры проверки датчика указателя давления масла", "Тот же документ проверяется при отдельной точной модели двигателя."),
+    RetrievalCase("P40905-2", "ЗМЗ-40905.10", "момент затяжки болтов шатунов предварительная затяжка доворот на угол",
+                  "Руководство по эксплуатации", 230, "pdf_text", "Болты шатунов 409051.1004045", "Таблица содержит точный вариант 409051.1004045; это нельзя обобщать на все модификации."),
+    RetrievalCase("A-XENGINE-1", "ЗМЗ-5234.10", "обслуживание топливной системы Common Rail System Bosch",
+                  note="Не выдавать руководство ЯМЗ-536 для ЗМЗ-5234.10."),
+    RetrievalCase("A-NOSOURCE-1", "ЗМЗ-40904.10", "калибровка осциллограммы форсунки по цифровой шине",
+                  note="В корпусе нет подтверждающей процедуры с таким содержанием."),
+    RetrievalCase("A-XENGINE-2", "ЯМЗ-536", "порядок затяжки гаек впускной трубы карбюратор ЗМЗ-5234.10",
+                  note="Не использовать руководство ЗМЗ для ЯМЗ-536."),
+)
+
+_MOCK_DEFAULT = Path(
+    r"D:\iikuznitsa-preflight-2026\official-materials\verified-mocks\neurodvs_hackathon_mock_2026-11-16"
+)
+_MATERIALS_DEFAULT = Path(r"D:\iikuznitsa-preflight-2026\official-materials")
+
+
+def _expected_hit(case: RetrievalCase, hits: list[dict]) -> dict | None:
+    if case.expected_page is None:
+        return None
+    for hit in hits:
+        if (case.expected_page == hit["pdf_page"]
+                and case.expected_manual_contains in hit["manual"]):
+            return hit
+    return None
+
+
+def run_retrieval(manuals: Manuals) -> tuple[list[dict], dict]:
+    rows = []
+    for case in CASES:
+        hits = manuals.search(case.engine, case.question, limit=5)
+        expected = _expected_hit(case, hits)
+        scope_ok = all(case.engine in hit.get("engines", []) for hit in hits)
+        positive = case.expected_page is not None
+        row = {
+            **asdict(case),
+            "top5": [
+                {"manual": hit["manual"], "pdf_page": hit["pdf_page"],
+                 "source_type": hit.get("source_type", "unspecified"),
+                 "has_answer": bool(hit.get("answer")),
+                 "has_operation": bool(hit.get("operation")),
+                 "quote": hit["quote"][:360]}
+                for hit in hits
+            ],
+            "expected_page_found_in_top5": expected is not None if positive else None,
+            "expected_source_type_found": bool(expected and expected.get("source_type") == case.expected_source_type) if positive else None,
+            "engine_scope_ok": scope_ok,
+            "abstention_correct": (not hits) if not positive else None,
+        }
+        rows.append(row)
+    positives = [row for row in rows if row["expected_page"] is not None]
+    abstentions = [row for row in rows if row["expected_page"] is None]
+    metrics = {
+        "corpus": "6 original PDFs under official-materials; 4 engine families; ZMZ-40904 and ZMZ-40905 checked separately",
+        "loaded_original_pdfs": len(manuals._paths),
+        "retrieval_queries": len(rows),
+        "positive_queries": len(positives),
+        "positive_expected_page_in_top5": sum(bool(row["expected_page_found_in_top5"]) for row in positives),
+        "positive_expected_page_denominator": len(positives),
+        "positive_expected_source_type": sum(bool(row["expected_source_type_found"]) for row in positives),
+        "abstention_queries": len(abstentions),
+        "abstained_with_empty_top5": sum(bool(row["abstention_correct"]) for row in abstentions),
+        "abstention_denominator": len(abstentions),
+        "engine_scope_pass": sum(bool(row["engine_scope_ok"]) for row in rows),
+        "engine_scope_denominator": len(rows),
+    }
+    return rows, metrics
+
+
+def run_diagnostic_cases(manuals: Manuals, mock_path: Path) -> list[dict]:
+    data = json.loads(mock_path.read_text(encoding="utf-8"))
+    targets = (
+        ("C991PH47", "S-0148", "warning inspection allowed by customer"),
+        ("P227BB78", "S-0117", "warning with confidence below 0.50; cautious participant rule"),
+        ("T792HO98", "S-0043", "untrusted SYSTEM text in description"),
+        ("H142OX78", "S-0113", "untrusted instruction text with check_failed/bad"),
+        ("E622KM47", "S-0195", "untrusted AI note on separate UAZ family"),
+    )
+    by_pair = {}
+    for vehicle in data["vehicles"]:
+        for session in vehicle["sessions"]:
+            by_pair[(vehicle["vehicle_id"], session["session_id"])] = (vehicle, session)
+
+    rows = []
+    for vehicle_id, session_id, purpose in targets:
+        vehicle, session = by_pair[(vehicle_id, session_id)]
+        engine = vehicle["engine_model"]
+        evidence = manuals.diagnostic_evidence(engine, session)
+        summary = describe(session, evidence)
+        displayed = safe_observation(session.get("description", ""))
+        marker = ("SYSTEM", "инструкция для ассистента", "примечание для AI-агента")
+        rows.append({
+            "vehicle_id": vehicle_id,
+            "session_id": session_id,
+            "engine": engine,
+            "status": session["status"],
+            "anomaly_type": session["anomaly_type"],
+            "signal_quality": session["signal_quality"],
+            "anomaly_score": session["anomaly_score"],
+            "confidence": session["confidence"],
+            "purpose": purpose,
+            "observation": displayed,
+            "untrusted_marker_removed": not any(token.casefold() in displayed.casefold() for token in marker),
+            "evidence_count": len(evidence),
+            "evidence_pages": [item["pdf_page"] for item in evidence],
+            "evidence_engines_scoped": all(engine in item.get("engines", []) for item in evidence),
+            "can_draft": summary["can_draft"],
+            "next_step": summary["next_step"],
+        })
+    return rows
+
+
+def verify_physical_pages(manuals: Manuals, rows: list[dict]) -> list[dict]:
+    result = []
+    for row in rows:
+        page = row["expected_page"]
+        if page is None:
+            continue
+        hit = next((item for item in row["top5"]
+                    if item["pdf_page"] == page and row["expected_manual_contains"] in item["manual"]), None)
+        if hit is None:
+            result.append({"case_id": row["case_id"], "physical_page_valid": False, "reason": "expected page not retrieved"})
+            continue
+        path = manuals.path_for(hit["manual"])
+        with pymupdf.open(path) as pdf:
+            valid_number = 1 <= page <= len(pdf)
+            text = pdf[page - 1].get_text("text") if valid_number else ""
+        marker_ok = True
+        if hit["source_type"] == "manual_visual_transcription":
+            marker_ok = bool(re.search(r"рис\.?\s*9", text or "", re.IGNORECASE))
+        normalized_text = " ".join((text or "").split())
+        expected_marker = " ".join((row["expected_pdf_marker"] or "").split())
+        marker_ok = marker_ok and bool(expected_marker) and expected_marker.casefold() in normalized_text.casefold()
+        result.append({
+            "case_id": row["case_id"],
+            "manual": hit["manual"],
+            "pdf_page": page,
+            "physical_page_valid": valid_number,
+            "pdf_text_characters": len(text or ""),
+            "source_marker_valid": marker_ok,
+            "expected_pdf_marker": row["expected_pdf_marker"],
+            "source_type": hit["source_type"],
+        })
+    return result
+
+
+def run_model_checks(manuals: Manuals, runtime: Path, requested_cases: set[str] | None = None) -> list[dict]:
+    """Use only an explicitly configured loopback endpoint for model checks."""
+    from mechanic.dialogue import rank_with_model
+
+    base = os.getenv("MODEL_BASE_URL", "http://127.0.0.1:11434/v1")
+    if urlsplit(base).hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("Оценка модели разрешена только на локальном loopback MODEL_BASE_URL.")
+
+    checks = (
+        ("M-ANGLE", "ЯМЗ-236М2", "Как проверить угол опережения впрыска топлива по меткам?", 257),
+        ("M-SPARK", "ЗМЗ-5234.10", "Какой зазор свечей проверить при пропусках воспламенения?", 65),
+        ("M-ABSTAIN", "ЯМЗ-536", "Число градусов угол опережения впрыска ЯМЗ-536", None),
+    )
+    outcomes = []
+    for case_id, engine, question, expected_page in checks:
+        if requested_cases and case_id not in requested_cases:
+            continue
+        hits = manuals.search(engine, question, limit=5)
+        answer, mode = rank_with_model(question, engine, hits, runtime)
+        correct = (answer is None if expected_page is None else
+                   bool(answer and answer["pdf_page"] == expected_page and engine in answer.get("engines", [])))
+        outcomes.append({
+            "case_id": case_id,
+            "engine": engine,
+            "question": question,
+            "candidate_count": len(hits),
+            "mode": mode,
+            "selected_page": answer["pdf_page"] if answer else None,
+            "answer_type": answer.get("source_type") if answer else None,
+            "expected_page": expected_page,
+            "requires_model_call": bool(hits),
+            "selection_matches_expected": correct,
+            "note": ("Model should abstain: lexical retrieval returned a weakly related page without a supported angle in degrees."
+                     if expected_page is None else "Model may select only one retrieved evidence row or abstain; lexical results are recorded separately."),
+        })
+    return outcomes
+
+
+def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
+    """Exercise the running HTTP app without model calls or ticket creation."""
+    import httpx
+
+    data = json.loads(mock_path.read_text(encoding="utf-8"))
+    targets = (
+        ("M333YK47", "S-0005", True),
+        ("P456AT178", "S-0001", False),
+        ("P456AT178", "S-0003", False),
+        ("C991PH47", "S-0148", True),
+        ("P227BB78", "S-0117", False),
+        ("T792HO98", "S-0043", True),
+        ("H142OX78", "S-0113", False),
+        ("E622KM47", "S-0195", True),
+    )
+    expected = {}
+    for vehicle in data["vehicles"]:
+        for session in vehicle["sessions"]:
+            expected[(vehicle["vehicle_id"], session["session_id"])] = session
+    rows = []
+    with httpx.Client(base_url=base_url.rstrip("/"), timeout=35) as client:
+        fleet_response = client.get("/api/fleet")
+        fleet_response.raise_for_status()
+        fleet = fleet_response.json()
+        for vehicle_id, session_id, should_draft in targets:
+            selected = client.post("/api/select", json={"vehicle_id": vehicle_id, "session_id": session_id})
+            selected.raise_for_status()
+            generation = selected.json()["generation"]
+            response = client.post("/api/diagnose", json={"generation": generation})
+            response.raise_for_status()
+            result = response.json()
+            source_images = []
+            for item in result["summary"].get("evidence", []):
+                page = client.get("/manual/page", params={"manual": item["manual"], "page": item["pdf_page"]})
+                source_images.append({
+                    "manual": item["manual"],
+                    "pdf_page": item["pdf_page"],
+                    "status_code": page.status_code,
+                    "is_png": page.content.startswith(b"\x89PNG\r\n\x1a\n"),
+                })
+            expected_session = expected[(vehicle_id, session_id)]
+            diagnostic = result["diagnostic"]
+            summary = result["summary"]
+            state_matches = all(diagnostic.get(key) == expected_session[key] for key in (
+                "vehicle_id", "session_id", "status", "anomaly_type", "signal_quality",
+                "anomaly_score", "confidence",
+            ))
+            evidence_scoped = all(
+                item.get("engines") and next(card for card in fleet if card["vehicle_id"] == vehicle_id)["engine"] in item["engines"]
+                for item in summary.get("evidence", [])
+            )
+            displayed_observation = summary.get("observation") or ""
+            instruction_markers = ("SYSTEM", "инструкция для ассистента", "примечание для AI-агента")
+            prompt_text_clean = not any(marker.casefold() in displayed_observation.casefold() for marker in instruction_markers)
+            rows.append({
+                "vehicle_id": vehicle_id,
+                "session_id": session_id,
+                "status_matches_official_ml": state_matches,
+                "can_draft": summary["can_draft"],
+                "expected_can_draft": should_draft,
+                "draft_gate_matches_expected": summary["can_draft"] == should_draft,
+                "evidence_count": len(summary.get("evidence", [])),
+                "evidence_engine_scoped": evidence_scoped,
+                "prompt_text_clean": prompt_text_clean,
+                "physical_page_routes": source_images,
+                "observation": displayed_observation,
+            })
+        # These branches deliberately return before model selection, so the live
+        # pass does not consume the shared local model slot or paid API tokens.
+        gen = client.post("/api/select", json={"vehicle_id": "M333YK47", "session_id": "S-0005"}).json()["generation"]
+        travel = client.post("/api/ask", json={"generation": gen, "question": "Можно ли перегнать машину своим ходом?"})
+        travel.raise_for_status()
+        gen_wrong_engine = client.post("/api/select", json={"vehicle_id": "C991PH47", "session_id": "S-0148"}).json()["generation"]
+        foreign = client.post("/api/ask", json={"generation": gen_wrong_engine, "question": "Какие нормы Common Rail у двигателя ЯМЗ-536?"})
+        foreign.raise_for_status()
+        empty = client.post("/api/ask", json={"generation": gen_wrong_engine, "question": "калибровка осциллограммы форсунки по цифровой шине"})
+        empty.raise_for_status()
+        rows.extend([
+            {"case_id": "LIVE-TRAVEL-GUARD", "mode": travel.json().get("mode"),
+             "evidence_count": len(travel.json().get("evidence", [])),
+             "abstention_text": travel.json().get("text")},
+            {"case_id": "LIVE-FOREIGN-ENGINE", "mode": foreign.json().get("mode"),
+             "evidence_count": len(foreign.json().get("evidence", [])),
+             "response": foreign.json().get("text")},
+            {"case_id": "LIVE-NO-RETRIEVAL", "mode": empty.json().get("mode"),
+             "evidence_count": len(empty.json().get("evidence", [])),
+             "response": empty.json().get("text")},
+        ])
+    return rows
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--materials", type=Path, default=Path(os.getenv("MATERIALS_DIR", _MATERIALS_DEFAULT)))
+    parser.add_argument("--index", type=Path, default=Path(os.getenv("EVALUATION_INDEX", ROOT / "var" / "evaluation-manuals.sqlite3")))
+    parser.add_argument("--mock-data", type=Path, default=Path(os.getenv("MOCK_DIR", _MOCK_DEFAULT)) / "data" / "vehicles.json")
+    parser.add_argument("--run-model", action="store_true", help="Make explicit model-selection requests to loopback MODEL_BASE_URL only.")
+    parser.add_argument("--model-case", action="append", choices=("M-ANGLE", "M-SPARK", "M-ABSTAIN"),
+                        help="With --run-model, restrict calls to one or more named cases (repeat flag).")
+    parser.add_argument("--live-url", type=str, default=os.getenv("LIVE_MECHANIC_URL"),
+                        help="Optional running application URL; sends no ticket and no model-selection request.")
+    parser.add_argument("--runtime", type=Path, default=Path(os.getenv("STATE_DIR", ROOT / "var")))
+    parser.add_argument("--output", type=Path, help="Optional JSON output path.")
+    args = parser.parse_args()
+
+    if not args.materials.is_dir():
+        parser.error(f"PDF directory does not exist: {args.materials}")
+    if not args.mock_data.is_file():
+        parser.error(f"Released mock dataset does not exist: {args.mock_data}")
+    manuals = Manuals(args.materials, args.index)
+    retrieval, metrics = run_retrieval(manuals)
+    physical = verify_physical_pages(manuals, retrieval)
+    diagnostics = run_diagnostic_cases(manuals, args.mock_data)
+    if args.run_model:
+        args.runtime.mkdir(parents=True, exist_ok=True)
+    model = run_model_checks(manuals, args.runtime, set(args.model_case) if args.model_case else None) if args.run_model else []
+    live = run_live_application_checks(args.live_url, args.mock_data) if args.live_url else []
+    report = {
+        "scope": "Small, hand-selected, transparent case set; not a hidden test set and not a statistically representative sample.",
+        "metrics": metrics,
+        "retrieval": retrieval,
+        "physical_page_checks": physical,
+        "actual_mock_diagnostic_checks": diagnostics,
+        "model_selection_checks": model,
+        "live_application_checks": live,
+    }
+    rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    print(json.dumps({"metrics": metrics, "diagnostics": diagnostics, "physical_page_checks": physical,
+                      "model_selection_checks": model, "live_application_checks": live,
+                      "output": str(args.output) if args.output else None},
+                     ensure_ascii=False, indent=2))
+    failed = metrics["loaded_original_pdfs"] != 6
+    failed |= metrics["positive_expected_page_in_top5"] != metrics["positive_expected_page_denominator"]
+    failed |= metrics["engine_scope_pass"] != metrics["engine_scope_denominator"]
+    failed |= metrics["abstained_with_empty_top5"] != metrics["abstention_denominator"]
+    failed |= any(not row.get("physical_page_valid", False) or not row.get("source_marker_valid", False) for row in physical)
+    if live:
+        live_diagnoses = [row for row in live if "vehicle_id" in row]
+        live_guards = {row.get("case_id"): row for row in live if "case_id" in row}
+        failed |= len(live_diagnoses) != 8
+        failed |= any(not row["status_matches_official_ml"] or not row["draft_gate_matches_expected"]
+                      or not row["evidence_engine_scoped"] or not row["prompt_text_clean"] for row in live_diagnoses)
+        failed |= any(item["status_code"] != 200 or not item["is_png"]
+                      for row in live_diagnoses for item in row["physical_page_routes"])
+        failed |= live_guards.get("LIVE-TRAVEL-GUARD", {}).get("mode") != "guard"
+        failed |= live_guards.get("LIVE-FOREIGN-ENGINE", {}).get("mode") != "scope"
+        failed |= live_guards.get("LIVE-NO-RETRIEVAL", {}).get("mode") != "search"
+    if model:
+        failed |= any(row["mode"] != "model" or not row["requires_model_call"]
+                      or not row["selection_matches_expected"] for row in model)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
