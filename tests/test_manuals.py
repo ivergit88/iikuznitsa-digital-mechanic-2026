@@ -1,0 +1,241 @@
+import pymupdf
+import pytest
+from pathlib import Path
+
+from mechanic.manuals import Manuals
+
+
+YAMZ236_RE = "ЯМЗ_236_руководство по эксплуатации.pdf"
+YAMZ236_RK = "ЯМЗ_236_руководство по РЕМОНТУ.pdf"
+ZMZ409 = "zmz-40904-40905_rk_2025.pdf"
+ZMZ5234 = "zmz-5234_rk_2025.pdf"
+YAMZ536_RE = "yamz-536_re_2016.pdf"
+YAMZ536_RK = "yamz-536_rk_2013.pdf"
+
+_UNICODE_FONTS = (
+    Path("C:/Windows/Fonts/arial.ttf"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+)
+
+
+def make_pdf(path, pages):
+    font = next((candidate for candidate in _UNICODE_FONTS if candidate.is_file()), None)
+    if font is None:
+        pytest.skip("A Unicode TrueType font is needed to generate the Russian PDF fixture.")
+    document = pymupdf.open()
+    for page_number in range(1, max(pages, default=1) + 1):
+        page = document.new_page()
+        if page_number in pages:
+            page.insert_textbox(
+                pymupdf.Rect(50, 40, 540, 800), pages[page_number],
+                fontname="Fixture", fontfile=str(font), fontsize=10,
+            )
+    document.save(path)
+    document.close()
+
+
+@pytest.fixture
+def manual_sources(tmp_path):
+    make_pdf(tmp_path / YAMZ236_RE, {
+        53: "Двигатель стучит. Ранний впрыск топлива в цилиндры. "
+            "Отрегулировать угол опережения впрыскивания топлива.",
+    })
+    make_pdf(tmp_path / YAMZ236_RK, {
+        255: "5.12 Установка топливного насоса высокого давления и "
+             "регулирование угла опережения впрыска топлива.",
+        256: "Рисунок 5.4 - Установка топливного насоса высокого давления.",
+        257: "Проворачивая коленчатый вал двигателя по ходу часовой стрелки,\n"
+             "если смотреть со стороны привода вентилятора, совместить метку (риску)\n"
+             "на шкиве коленчатого вала с меткой указателя на крышке шестерен\n"
+             "распределения, соответствующей установочному углу опережения впрыска\n"
+             "топлива для данной модели двигателя или совместить метки на картере\n"
+             "маховика.",
+        276: "6.5.4 Проверить угол опережения впрыска топлива и клапанные зазоры.",
+    })
+    make_pdf(tmp_path / ZMZ5234, {
+        17: "Рис.9. Порядок затяжки гаек впускной трубы",
+        54: "Зазор между электродами свечи не соответствует норме. "
+            "Проверить зазор круглым щупом и при необходимости отрегулировать.",
+        65: "Зазор между электродами свечи - 0,85…1,0 мм. "
+            "Зазор измеряется круглым щупом. Свеча с поврежденным изолятором подлежит замене.",
+    })
+    make_pdf(tmp_path / ZMZ409, {
+        1: "ЗМЗ-40905.10: Проверить давление масла.",
+        103: "2.1 Перебои или отказ в работе одного из цилиндров двигателя: "
+             "нарушение контактов в системе зажигания устранить; нагар на свече заменить; "
+             "неисправную свечу заменить; проверить катушку зажигания и разъем форсунки.",
+    })
+    return tmp_path
+
+
+def test_search_returns_exact_source_and_physical_pdf_page(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", "ранний впрыск", limit=5)
+
+    assert hits
+    assert hits[0]["manual"] == "236-3902150-Б РЭ (2010, 172 стр.)"
+    assert hits[0]["pdf_page"] == 53
+    assert "Ранний впрыск топлива в цилиндры" in hits[0]["quote"]
+    assert hits[0]["engines"] == ["ЯМЗ-236М2"]
+    assert manuals.path_for(hits[0]["manual"]) == manual_sources / YAMZ236_RE
+
+
+def test_search_is_scoped_to_exact_engine_and_abstains_on_no_match(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    assert manuals.search("ЯМЗ-536", "ранний впрыск") == []
+    assert manuals.search("ЯМЗ-236М2", "unrelated absent phrase") == []
+    assert manuals.search("unknown engine", "масло") == []
+    assert manuals.search("ЯМЗ-236М2", "впрыск", limit=0) == []
+
+
+def test_diagnostic_evidence_has_curated_f08_pages_and_operations(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+    diagnostic = {"status": "anomaly", "anomaly_type": "F08"}
+
+    evidence = manuals.diagnostic_evidence("ЯМЗ-236М2", diagnostic)
+
+    assert [(row["manual"], row["pdf_page"]) for row in evidence] == [
+        ("236-3902150-Б РЭ (2010, 172 стр.)", 53),
+        ("236.01.01 РК (2014, 287 стр.)", 255),
+        ("236.01.01 РК (2014, 287 стр.)", 256),
+        ("236.01.01 РК (2014, 287 стр.)", 257),
+        ("236.01.01 РК (2014, 287 стр.)", 276),
+    ]
+    assert "Ранний впрыск топлива в цилиндры" in evidence[0]["quote"]
+    assert "operation" not in evidence[0]
+    assert "operation" not in evidence[1]
+    assert "operation" not in evidence[2]
+    assert "operation" not in evidence[3]
+    assert evidence[4]["operation"]
+    assert "answer" in evidence[3]
+    assert evidence[2]["source_type"] == "manual_visual_transcription"
+    assert all(row["engines"] == ["ЯМЗ-236М2"] for row in evidence)
+
+
+@pytest.mark.parametrize("engine,diagnostic", [
+    ("ЯМЗ-536", {"status": "anomaly", "anomaly_type": "F08"}),
+    ("ЯМЗ-236М2", {"status": "normal", "anomaly_type": None}),
+    ("ЯМЗ-236М2", {"status": "anomaly", "anomaly_type": "F03"}),
+    ("ЗМЗ-40905.10", {"status": "anomaly", "anomaly_type": "F08"}),
+    ("ЯМЗ-236М2", {"status": "anomaly", "anomaly_type": "F12"}),
+])
+def test_curated_f08_evidence_does_not_escape_its_case(manual_sources, tmp_path, engine, diagnostic):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    assert manuals.diagnostic_evidence(engine, diagnostic) == []
+
+
+def test_search_indexes_each_engine_of_shared_manual(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЗМЗ-40905.10", "давление масла")
+
+    assert hits
+    assert hits[0]["manual"] == (
+        "Руководство по эксплуатации, техническому обслуживанию и ремонту "
+        "(2025, 238 стр.)"
+    )
+    assert hits[0]["engines"] == ["ЗМЗ-40904.10", "ЗМЗ-40905.10"]
+    assert manuals.search("ЗМЗ-5234.10", "давление масла") == []
+
+
+def test_visual_order_query_is_labeled_and_cites_figure_page(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЗМЗ-5234.10", "порядок затяжки гаек впускной трубы")
+
+    assert hits[0]["pdf_page"] == 17
+    assert hits[0]["source_type"] == "manual_visual_transcription"
+    assert "11, 8, 1, 3, 6, 9" in hits[0]["quote"]
+    assert "10, 5, 4, 2, 7, 12" in hits[0]["quote"]
+    assert "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12" in hits[0]["quote"]
+    assert hits[0]["operation"]
+
+
+def test_inflected_russian_order_question_prioritizes_figure_page(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЗМЗ-5234.10", "В каком порядке затягивать гайки впускной трубы?")
+
+    assert hits[0]["pdf_page"] == 17
+    assert hits[0]["source_type"] == "manual_visual_transcription"
+
+
+def test_unrelated_question_does_not_receive_curated_angle_answer(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", "Что означает угол опережения впрыска топлива?")
+
+    assert hits
+    assert all("answer" not in row for row in hits)
+
+
+def test_yamz_angle_question_prioritizes_verified_p257_answer(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search("ЯМЗ-236М2", "Как проверить угол опережения впрыска топлива?")
+
+    assert hits[0]["manual"] == "236.01.01 РК (2014, 287 стр.)"
+    assert hits[0]["pdf_page"] == 257
+    assert "по часовой стрелке" in hits[0]["answer"]
+    assert "со стороны привода вентилятора" in hits[0]["answer"]
+    assert "метки" in hits[0]["answer"]
+    assert "32-40" not in hits[0]["answer"]
+
+
+def test_zmz5234_f12_evidence_is_engine_scoped_and_uses_verified_gap(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+    diagnostic = {"status": "anomaly", "anomaly_type": "F12"}
+
+    evidence = manuals.diagnostic_evidence("ЗМЗ-5234.10", diagnostic)
+    hits = manuals.search("ЗМЗ-5234.10", "Как проверить свечи при пропусках в цилиндре?")
+
+    assert [(row["pdf_page"]) for row in evidence] == [54, 65]
+    assert evidence[1]["operation"]
+    assert "0,85-1,0 мм" in evidence[1]["answer"]
+    assert hits[0]["pdf_page"] == 65
+    assert "0,85-1,0 мм" in hits[0]["answer"]
+    assert manuals.diagnostic_evidence("ЯМЗ-236М2", diagnostic) == []
+    assert manuals.search("ЯМЗ-236М2", "как проверить свечи при пропусках") == []
+
+
+def test_uaz_zmz40905_f12_uses_actual_single_cylinder_inspection(manual_sources, tmp_path):
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+    diagnostic = {"status": "anomaly", "anomaly_type": "F12"}
+
+    evidence = manuals.diagnostic_evidence("ЗМЗ-40905.10", diagnostic)
+    hits = manuals.search("ЗМЗ-40905.10", "Как проверить пропуски в одном цилиндре?")
+
+    assert len(evidence) == 1 and evidence[0]["pdf_page"] == 103
+    assert "operation" in evidence[0]
+    assert hits[0]["pdf_page"] == 103 and hits[0]["answer"]
+    assert [row["pdf_page"] for row in manuals.diagnostic_evidence("ЗМЗ-5234.10", diagnostic)] == [54, 65]
+
+
+def test_yamz536_f08_hard_knock_gets_conditional_ecu_diagnostic(manual_sources, tmp_path):
+    make_pdf(manual_sources / YAMZ536_RE, {
+        198: "3.8 Открыт аварийный клапан в рампе. Затрудненный слив топлива в бак "
+             "ухудшает регулирование топливоподачи и может привести к жесткой работе двигателя.",
+        199: "3.8 Сработал защитный алгоритм: открылся аварийный клапан в рампе. "
+             "Подключить диагностический прибор и проверить наличие ошибок в ЭСУ. "
+             "Проверить показания счетчика открытия аварийного клапана.",
+    })
+    make_pdf(manual_sources / YAMZ536_RK, {1: "Руководство по ремонту ЯМЗ-536."})
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+    diagnostic = {
+        "status": "anomaly", "anomaly_type": "F08",
+        "description": "Неравномерная работа с жестким стуком в одном цилиндре",
+    }
+
+    evidence = manuals.diagnostic_evidence("ЯМЗ-536", diagnostic)
+    hits = manuals.search("ЯМЗ-536", "Стук в цилиндре. Что проверить?")
+
+    assert [row["pdf_page"] for row in evidence] == [198, 199]
+    assert "operation" not in evidence[0]
+    assert "Только если подтверждено" in evidence[1]["operation"]
+    assert [row["pdf_page"] for row in hits[:2]] == [198, 199]
+    assert manuals.diagnostic_evidence("ЯМЗ-536", {**diagnostic, "description": "Низкая мощность"}) == []
+    assert manuals.diagnostic_evidence("ЗМЗ-40905.10", diagnostic) == []

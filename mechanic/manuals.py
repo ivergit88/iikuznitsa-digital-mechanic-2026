@@ -1,0 +1,514 @@
+"""Engine-scoped retrieval from the six official, page-addressable PDF manuals."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from contextlib import closing
+import sqlite3
+from pathlib import Path
+
+import pymupdf
+
+
+LOG = logging.getLogger(__name__)
+
+# Manual values are the identifiers/titles used in section 3 of the official
+# specification. Source filenames are those in the verified materials folder.
+_CATALOG = (
+    ("236-3902150-Б РЭ (2010, 172 стр.)", "ЯМЗ_236_руководство по эксплуатации.pdf", ("ЯМЗ-236М2",)),
+    ("236.01.01 РК (2014, 287 стр.)", "ЯМЗ_236_руководство по РЕМОНТУ.pdf", ("ЯМЗ-236М2",)),
+    ("536.3902150 РЭ (2016, 285 стр.)", "yamz-536_re_2016.pdf", ("ЯМЗ-536",)),
+    ("536.01.02 РК (2013, 603 стр.)", "yamz-536_rk_2013.pdf", ("ЯМЗ-536",)),
+    ("Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)",
+     "zmz-5234_rk_2025.pdf", ("ЗМЗ-5234.10",)),
+    ("Руководство по эксплуатации, техническому обслуживанию и ремонту (2025, 238 стр.)",
+     "zmz-40904-40905_rk_2025.pdf", ("ЗМЗ-40904.10", "ЗМЗ-40905.10")),
+)
+_ENGINE_SET = frozenset(engine for _, _, engines in _CATALOG for engine in engines)
+_MANUAL_BY_ID = {manual: (filename, engines) for manual, filename, engines in _CATALOG}
+_SCHEMA_VERSION = "1"
+_TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+_SPACE = re.compile(r"\s+")
+_STOPWORDS = frozenset(("как", "ли", "в", "во", "на", "по", "при", "для", "с", "со", "и", "или", "а", "к", "из", "о", "об", "это", "что"))
+
+# This is a narrowly scoped, verified transcription of Fig. 9. Physical PDF
+# page 17 has a drawing and caption, but its text layer does not contain the
+# numbered sequence. Keep the provenance explicit in returned search results.
+_ZMZ5234_FIG9_QUOTE = (
+    "Рис. 9 (физическая стр. 17): верхний ряд слева направо: 11, 8, 1, 3, 6, 9; "
+    "нижний ряд слева направо: 10, 5, 4, 2, 7, 12. "
+    "Порядок затяжки: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12."
+)
+_ZMZ5234_FIG9_OPERATION = (
+    "Затянуть гайки впускной трубы по порядку 1-12; расположение на рис. 9: "
+    "верхний ряд слева направо - 11, 8, 1, 3, 6, 9; "
+    "нижний ряд слева направо - 10, 5, 4, 2, 7, 12."
+)
+_YAMZ236_FIG54_QUOTE = (
+    "Рисунок 5.4 - Установка топливного насоса высокого давления; "
+    "на схеме обозначены муфта опережения впрыска топлива и метки Д и Е."
+)
+_YAMZ236_ANGLE_ANSWER = (
+    "Проворачивая коленчатый вал по часовой стрелке со стороны привода вентилятора, "
+    "совместить метку на шкиве с меткой указателя, соответствующей установочному углу "
+    "для этой модели двигателя; также можно совместить метки на картере маховика. "
+    "Руководство не задает на этих страницах численную допустимую погрешность угла."
+)
+_ZMZ5234_F12_ANSWER = (
+    "Для проверки пропусков начните со свечей: осмотрите изоляторы, измерьте "
+    "зазор круглым щупом. Для ЗМЗ-5234.10 руководство указывает зазор 0,85-1,0 мм."
+)
+_ZMZ5234_F12_PAGES = (
+    (54, ("зазор между электродами свечи", "проверить зазор круглым щупом"), None),
+    (65, ("0,85…1,0 мм", "зазор измеряется круглым щупом"),
+     "Осмотреть свечи зажигания и измерить зазор круглым щупом; для ЗМЗ-5234.10 руководство указывает 0,85-1,0 мм."),
+)
+_ZMZ409_F12_MANUAL = "Руководство по эксплуатации, техническому обслуживанию и ремонту (2025, 238 стр.)"
+_ZMZ409_F12_PAGES = (
+    (_ZMZ409_F12_MANUAL, 103,
+     ("перебои или отказ в работе одного из цилиндров", "системе зажигания"),
+     "При перебоях в одном цилиндре проверить контакты системы зажигания и осмотреть свечу; неисправную свечу заменить."),
+)
+_YAMZ536_MANUAL = "536.3902150 РЭ (2016, 285 стр.)"
+_YAMZ536_F08_PAGES = (
+    (_YAMZ536_MANUAL, 198,
+     ("открыт аварийный", "затрудненный слив топлива", "жесткой работе двигателя"), None),
+    (_YAMZ536_MANUAL, 199,
+     ("сработал защитный алгоритм", "аварийный клапан в рампе", "подключить диагностический прибор"),
+     "Только если подтверждено открытие аварийного клапана в рампе: подключить диагностический прибор и проверить ошибки ЭСУ и счетчик открытия клапана."),
+)
+
+# Only these four pages are used for the F08 / ЯМЗ-236М2 demonstration path.
+# Each expected phrase is checked against the indexed PDF text before returning
+# a result; a changed or missing page therefore fails closed.
+_F08_236_PAGES = (
+    ("236-3902150-Б РЭ (2010, 172 стр.)", 53,
+     ("ранний впрыск топлива",), None),
+    ("236.01.01 РК (2014, 287 стр.)", 255,
+     ("5.12 установка топливного насоса",), None),
+    ("236.01.01 РК (2014, 287 стр.)", 256,
+     ("рисуно", "5.4", "топливно"), None),
+    ("236.01.01 РК (2014, 287 стр.)", 257,
+     ("совместить метку", "углу опережения впрыска топлива"), None),
+    ("236.01.01 РК (2014, 287 стр.)", 276,
+     ("6.5.4 проверить угол опережения впрыска топлива",),
+     "Проверить угол опережения впрыска топлива по п. 6.5.4; регулировка описана в п. 5.12.1."),
+)
+
+
+class Manuals:
+    """Build/reuse a local SQLite FTS index and return physical-page evidence."""
+
+    def __init__(self, materials_dir: Path, db_path: Path):
+        self.materials_dir = Path(materials_dir)
+        self.db_path = Path(db_path)
+        if not self.materials_dir.is_dir():
+            raise FileNotFoundError(f"Каталог руководств не найден: {self.materials_dir}")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._paths = self._resolve_sources()
+        self._ensure_index()
+
+    def _resolve_sources(self) -> dict[str, Path]:
+        available = {path.name.casefold(): path for path in self.materials_dir.glob("*.pdf")}
+        return {
+            manual: available[filename.casefold()]
+            for manual, filename, _ in _CATALOG
+            if filename.casefold() in available
+        }
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.db_path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
+        return connection
+
+    def _manifest(self) -> str:
+        files = []
+        for manual, filename, engines in _CATALOG:
+            path = self._paths.get(manual)
+            if path is None:
+                continue
+            stat = path.stat()
+            files.append({
+                "manual": manual,
+                "filename": filename,
+                "engines": engines,
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            })
+        return json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def _ensure_index(self) -> None:
+        manifest = self._manifest()
+        connection = self._connect()
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS manual_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS manual_pages USING "
+                "fts5(manual UNINDEXED, engine UNINDEXED, pdf_page UNINDEXED, text, "
+                "tokenize='unicode61 remove_diacritics 0')"
+            )
+            values = dict(connection.execute("SELECT key, value FROM manual_state"))
+            if values.get("schema") == _SCHEMA_VERSION and values.get("manifest") == manifest:
+                connection.commit()
+                return
+
+            connection.execute("DELETE FROM manual_pages")
+            for manual, _, engines in _CATALOG:
+                path = self._paths.get(manual)
+                if path is None:
+                    LOG.warning("Руководство отсутствует, оно пропущено: %s", manual)
+                    continue
+                LOG.info("Индексирование руководства: %s", path.name)
+                rows = []
+                with pymupdf.open(path) as pdf:
+                    for page_number, page in enumerate(pdf, 1):
+                        text = page.get_text("text") or ""
+                        for engine in engines:
+                            rows.append((manual, engine, page_number, text))
+                connection.executemany(
+                    "INSERT INTO manual_pages(manual, engine, pdf_page, text) VALUES (?, ?, ?, ?)",
+                    rows,
+                )
+            connection.execute(
+                "INSERT INTO manual_state(key, value) VALUES('schema', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_SCHEMA_VERSION,),
+            )
+            connection.execute(
+                "INSERT INTO manual_state(key, value) VALUES('manifest', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (manifest,),
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def path_for(self, manual: str) -> Path:
+        """Return the source PDF path for an exact section 3 manual identifier."""
+        if manual not in _MANUAL_BY_ID:
+            raise KeyError(f"Неизвестное руководство: {manual}")
+        filename, _ = _MANUAL_BY_ID[manual]
+        return self._paths.get(manual, self.materials_dir / filename)
+
+    def search(self, engine: str, query: str, limit: int = 5) -> list[dict]:
+        """Search only the exact engine's manuals and preserve PDF page numbers."""
+        if engine not in _ENGINE_SET or not isinstance(query, str):
+            return []
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if limit <= 0:
+            return []
+        limit = min(limit, 20)
+        terms = [term for term in _TOKEN.findall(query) if term.casefold() not in _STOPWORDS]
+        if not terms:
+            return []
+
+        # Quote every token to keep SQLite FTS operators and punctuation in the
+        # user's query from becoming executable MATCH syntax.
+        match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT manual, pdf_page, text FROM manual_pages "
+                "WHERE manual_pages MATCH ? AND engine = ? "
+                "ORDER BY bm25(manual_pages), CAST(pdf_page AS INTEGER) LIMIT ?",
+                (match_query, engine, limit + 1),
+            ).fetchall()
+
+        result = []
+        minimum_coverage = 1 if len(terms) == 1 else max(2, (len(terms) + 1) // 2)
+        for row in rows:
+            manual = row["manual"]
+            page_text = row["text"] or ""
+            present_terms = {term.casefold() for term in _TOKEN.findall(page_text)}
+            if len(present_terms.intersection(term.casefold() for term in terms)) < minimum_coverage:
+                continue
+            quote = self._excerpt(page_text, terms)
+            result.append({
+                "manual": manual,
+                "pdf_page": int(row["pdf_page"]),
+                "quote": quote,
+                "engines": list(_MANUAL_BY_ID[manual][1]),
+                "source_type": "pdf_text",
+            })
+
+        if self._is_zmz5234_intake_order_query(engine, query):
+            visual = self._visual_transcription()
+            if visual is not None:
+                result = [visual] + [
+                    row for row in result
+                    if not (row["manual"] == visual["manual"] and row["pdf_page"] == 17)
+                ]
+        if self._is_yamz236_angle_check_query(engine, query):
+            angle = self._yamz236_angle_answer()
+            if angle is not None:
+                result = [angle] + [
+                    row for row in result
+                    if not (row["manual"] == angle["manual"] and row["pdf_page"] == 257)
+                ]
+        if self._is_zmz5234_spark_query(engine, query):
+            spark = self._zmz5234_spark_answer()
+            if spark is not None:
+                result = [spark] + [
+                    row for row in result
+                    if not (row["manual"] == spark["manual"] and row["pdf_page"] == 65)
+                ]
+        if self._is_zmz409_spark_query(engine, query):
+            spark = self._zmz409_spark_answer(engine)
+            if spark is not None:
+                result = [spark] + [
+                    row for row in result
+                    if not (row["manual"] == spark["manual"] and row["pdf_page"] == 103)
+                ]
+        if self._is_yamz536_knock_query(engine, query):
+            conditional = self.diagnostic_evidence(engine, {
+                "status": "anomaly", "anomaly_type": "F08", "description": query,
+            })
+            result = conditional + [
+                row for row in result
+                if not (row["manual"] == _YAMZ536_MANUAL and row["pdf_page"] in (198, 199))
+            ]
+        return result[:limit]
+
+    def diagnostic_evidence(self, engine: str, diagnostic: dict) -> list[dict]:
+        """Return a small verified evidence set for the S1 F08 / ЯМЗ-236М2 case."""
+        if not isinstance(diagnostic, dict) or diagnostic.get("status") != "anomaly":
+            return []
+        if engine == "ЯМЗ-236М2" and diagnostic.get("anomaly_type") == "F08":
+            curated_pages = _F08_236_PAGES
+        elif engine == "ЗМЗ-5234.10" and diagnostic.get("anomaly_type") == "F12":
+            curated_pages = tuple(
+                ("Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)",
+                 page, markers, operation)
+                for page, markers, operation in _ZMZ5234_F12_PAGES
+            )
+        elif engine == "ЯМЗ-536" and diagnostic.get("anomaly_type") == "F08" and any(
+                term in (diagnostic.get("description") or "").casefold()
+                for term in ("стук", "жестк")):
+            curated_pages = _YAMZ536_F08_PAGES
+        elif engine in ("ЗМЗ-40904.10", "ЗМЗ-40905.10") and diagnostic.get("anomaly_type") == "F12":
+            curated_pages = _ZMZ409_F12_PAGES
+        else:
+            return []
+        evidence = []
+        with closing(self._connect()) as connection:
+            for manual, page, markers, operation in curated_pages:
+                if engine not in _MANUAL_BY_ID[manual][1]:
+                    continue
+                row = connection.execute(
+                    "SELECT text FROM manual_pages WHERE manual=? AND engine=? AND pdf_page=? LIMIT 1",
+                    (manual, engine, page),
+                ).fetchone()
+                if row is None:
+                    continue
+                text = _SPACE.sub(" ", row["text"]).strip()
+                folded = text.casefold()
+                if not all(marker.casefold() in folded for marker in markers):
+                    continue
+                result = {
+                    "manual": manual,
+                    "pdf_page": page,
+                    "quote": self._curated_page_excerpt(text, markers),
+                    "engines": [engine],
+                    "source_type": "pdf_text",
+                }
+                if page == 256:
+                    result["quote"] = _YAMZ236_FIG54_QUOTE
+                    result["source_type"] = "manual_visual_transcription"
+                if page == 257:
+                    angle = self._yamz236_angle_answer()
+                    if angle is not None:
+                        result["answer"] = angle["answer"]
+                if engine == "ЗМЗ-5234.10" and page == 65:
+                    spark = self._zmz5234_spark_answer()
+                    if spark is not None:
+                        result["answer"] = spark["answer"]
+                if page == 103 and engine in ("ЗМЗ-40904.10", "ЗМЗ-40905.10"):
+                    spark = self._zmz409_spark_answer(engine)
+                    if spark is not None:
+                        result["answer"] = spark["answer"]
+                if operation:
+                    result["operation"] = operation
+                evidence.append(result)
+        return evidence
+
+    @staticmethod
+    def _excerpt(text: str, terms: list[str], max_chars: int = 520) -> str:
+        normalized = _SPACE.sub(" ", text or "").strip()
+        if len(normalized) <= max_chars:
+            return normalized
+        folded = normalized.casefold()
+        positions = [folded.find(term.casefold()) for term in terms]
+        positions = [position for position in positions if position >= 0]
+        center = min(positions) if positions else 0
+        start = max(0, center - max_chars // 4)
+        end = min(len(normalized), start + max_chars)
+        if start:
+            next_space = normalized.find(" ", start)
+            if next_space >= 0:
+                start = next_space + 1
+        if end < len(normalized):
+            prev_space = normalized.rfind(" ", start, end)
+            if prev_space > start:
+                end = prev_space
+        return ("…" if start else "") + normalized[start:end] + ("…" if end < len(normalized) else "")
+
+    @classmethod
+    def _curated_page_excerpt(cls, text: str, markers: tuple[str, ...]) -> str:
+        return cls._excerpt(text, list(markers), max_chars=520)
+
+    @staticmethod
+    def _is_zmz5234_intake_order_query(engine: str, query: str) -> bool:
+        folded = query.casefold()
+        return (
+            engine == "ЗМЗ-5234.10"
+            and ("гайк" in folded or "гаек" in folded)
+            and ("впуск" in folded or "впускной" in folded)
+            and any(term in folded for term in ("поряд", "последователь", "очеред"))
+        )
+
+    @staticmethod
+    def _is_yamz236_angle_check_query(engine: str, query: str) -> bool:
+        folded = query.casefold()
+        return (
+            engine == "ЯМЗ-236М2"
+            and "угол" in folded
+            and "опереж" in folded
+            and "впрыск" in folded
+            and any(term in folded for term in ("провер", "как", "check"))
+        )
+
+    def _yamz236_angle_answer(self) -> dict | None:
+        manual = "236.01.01 РК (2014, 287 стр.)"
+        engine = "ЯМЗ-236М2"
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT text FROM manual_pages WHERE manual=? AND engine=? AND pdf_page=257 LIMIT 1",
+                (manual, engine),
+            ).fetchone()
+        if row is None:
+            return None
+        text = _SPACE.sub(" ", row["text"]).casefold()
+        if not all(marker in text for marker in (
+                "проворачивая коленчатый вал двигателя по ходу часовой стрелки",
+                "метку (риску) на шкиве коленчатого вала",
+                "углу опережения впрыска топлива")):
+            return None
+        return {
+            "manual": manual,
+            "pdf_page": 257,
+            "quote": self._curated_page_excerpt(row["text"], (
+                "проворачивая коленчатый вал", "совместить метку",
+            )),
+            "engines": [engine],
+            "source_type": "pdf_text",
+            "answer": _YAMZ236_ANGLE_ANSWER,
+        }
+
+    @staticmethod
+    def _is_zmz5234_spark_query(engine: str, query: str) -> bool:
+        folded = query.casefold()
+        return (
+            engine == "ЗМЗ-5234.10"
+            and any(term in folded for term in ("пропуск", "свеч", "неравномер"))
+            and any(term in folded for term in ("провер", "как", "осмотр"))
+        )
+
+    def _zmz5234_spark_answer(self) -> dict | None:
+        manual = "Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)"
+        engine = "ЗМЗ-5234.10"
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT text FROM manual_pages WHERE manual=? AND engine=? AND pdf_page=65 LIMIT 1",
+                (manual, engine),
+            ).fetchone()
+        if row is None:
+            return None
+        text = _SPACE.sub(" ", row["text"]).casefold()
+        if not all(marker in text for marker in (
+                "0,85…1,0 мм", "зазор измеряется круглым щупом")):
+            return None
+        return {
+            "manual": manual,
+            "pdf_page": 65,
+            "quote": self._curated_page_excerpt(row["text"], (
+                "зазор между электродами свечи", "0,85…1,0 мм",
+            )),
+            "engines": [engine],
+            "source_type": "pdf_text",
+            "answer": _ZMZ5234_F12_ANSWER,
+            "operation": _ZMZ5234_F12_PAGES[1][2],
+        }
+
+    @staticmethod
+    def _is_zmz409_spark_query(engine: str, query: str) -> bool:
+        folded = query.casefold()
+        return (
+            engine in ("ЗМЗ-40904.10", "ЗМЗ-40905.10")
+            and any(term in folded for term in ("пропуск", "свеч", "цилиндр", "неравномер"))
+            and any(term in folded for term in ("провер", "как", "осмотр", "проверь"))
+        )
+
+    def _zmz409_spark_answer(self, engine: str) -> dict | None:
+        manual, page, markers, operation = _ZMZ409_F12_PAGES[0]
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT text FROM manual_pages WHERE manual=? AND engine=? AND pdf_page=? LIMIT 1",
+                (manual, engine, page),
+            ).fetchone()
+        if row is None:
+            return None
+        text = _SPACE.sub(" ", row["text"]).casefold()
+        if not all(marker in text for marker in markers):
+            return None
+        return {
+            "manual": manual,
+            "pdf_page": page,
+            "quote": self._curated_page_excerpt(row["text"], markers),
+            "engines": list(_MANUAL_BY_ID[manual][1]),
+            "source_type": "pdf_text",
+            "answer": "При перебоях в одном цилиндре руководство предписывает проверить контакты системы зажигания; далее проверить свечу, катушку и разъём форсунки. См. физическую страницу 103.",
+            "operation": operation,
+        }
+
+    @staticmethod
+    def _is_yamz536_knock_query(engine: str, query: str) -> bool:
+        folded = query.casefold()
+        return (
+            engine == "ЯМЗ-536"
+            and any(term in folded for term in ("стук", "жестк"))
+            and any(term in folded for term in ("провер", "диагност", "что делать", "что проверить"))
+        )
+
+    def _visual_transcription(self) -> dict | None:
+        manual = "Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)"
+        if manual not in self._paths:
+            return None
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT text FROM manual_pages WHERE manual=? AND engine=? AND pdf_page=17 LIMIT 1",
+                (manual, "ЗМЗ-5234.10"),
+            ).fetchone()
+        # The sequence is manually transcribed from Fig. 9 and is returned only
+        # if the source page's text layer independently identifies that figure.
+        if row is None or "рис.9" not in _SPACE.sub("", row["text"]).casefold():
+            return None
+        return {
+            "manual": manual,
+            "pdf_page": 17,
+            "quote": _ZMZ5234_FIG9_QUOTE,
+            "engines": ["ЗМЗ-5234.10"],
+            "source_type": "manual_visual_transcription",
+            "operation": _ZMZ5234_FIG9_OPERATION,
+        }
