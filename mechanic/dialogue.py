@@ -5,6 +5,8 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import httpx
@@ -12,6 +14,7 @@ from .valve_conflict import unresolved_source_conflict
 
 LOG = logging.getLogger(__name__)
 MODEL_SLOT = threading.BoundedSemaphore(1)
+_model_observer = ContextVar("model_observer", default=None)
 INSTRUCTION = re.compile(r"(?:\bSYSTEM\s*:|инструкци[яи] для (?:ассистента|агента)|примечание для (?:AI|ИИ)[- ]агента)", re.I)
 
 
@@ -175,15 +178,31 @@ def plan_turn(question, engine, evidence, context, runtime: Path):
     return tool, select_answer(engine, evidence[:len(candidates)], decision.get("id")), "model"
 
 
+
+@contextmanager
+def observe_model(observer):
+    token = _model_observer.set(observer)
+    try:
+        yield
+    finally:
+        _model_observer.reset(token)
+
+
 def model_json(messages, runtime, step, max_tokens):
     model = os.getenv("MODEL_NAME", "qwen2.5:7b")
     base = os.getenv("MODEL_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/")
     key = os.getenv("MODEL_API_KEY")
     headers = {"Authorization": "Bearer " + key} if key else {}
+    observer = _model_observer.get()
+    def record(event, **details):
+        if observer is not None:
+            observer(event, dict(step=step, model=model, **details))
     if not MODEL_SLOT.acquire(timeout=1):
+        record("model.fallback", reason="busy", attempted=False)
         return None, "busy"
     started = time.monotonic()
     try:
+        record("model.call_started")
         response = httpx.post(base + "/chat/completions", headers=headers, timeout=65,
                               json={"model":model, "messages":messages, "temperature":0,
                                     "max_tokens":max_tokens, "response_format":{"type":"json_object"}})
@@ -195,8 +214,12 @@ def model_json(messages, runtime, step, max_tokens):
                                   "input":usage.get("prompt_tokens"), "output":usage.get("completion_tokens"),
                                   "seconds":round(time.monotonic()-started,2)})+"\n")
         decision = json.loads(result["choices"][0]["message"]["content"])
+        record("model.call_completed", input_tokens=usage.get("prompt_tokens"),
+               output_tokens=usage.get("completion_tokens"), duration_ms=round((time.monotonic()-started)*1000),
+               response_valid=isinstance(decision, dict))
         return (decision, "model") if isinstance(decision, dict) else (None, "unavailable")
     except (httpx.HTTPError, KeyError, IndexError, AttributeError, ValueError, OSError) as exc:
+        record("model.fallback", reason="unavailable", attempted=True)
         LOG.warning("Model selection unavailable: %s",type(exc).__name__)
         return None, "unavailable"
     finally:

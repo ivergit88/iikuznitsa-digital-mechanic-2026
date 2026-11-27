@@ -418,3 +418,64 @@ def test_legacy_draft_without_urgency_choice_migrates_and_stays_confirmable(flow
     ticket_payload = [body for route, body in MockHandler.records if route == "/tickets"]
     assert result["ticket_id"] == "TKT-0001"
     assert ticket_payload == [reviewed_payload]
+
+
+def read_workflow_events(db_path):
+    with sqlite3.connect(db_path) as db:
+        db.row_factory = sqlite3.Row
+        return [dict(row) for row in db.execute(
+            "SELECT event_id, occurred_at, generation, vehicle_id, session_id, event_type, metadata_json "
+            "FROM workflow_events ORDER BY event_id"
+        )]
+
+
+def test_workflow_events_capture_one_action_priority_receipt_and_replay(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    proof = [{
+        "manual": "236.01.01 РК",
+        "pdf_page": 255,
+        "operation": "Проверить угол опережения впрыска",
+        "quote": "Секретный тестовый фрагмент не должен попасть в журнал.",
+        "engines": ["ЯМЗ-236М2"],
+    }]
+
+    draft = flow.draft(generation, diagnostic, proof, urgency="low")
+    receipt = flow.confirm(generation, draft["draft_id"])
+    replay = flow.confirm(generation, draft["draft_id"])
+
+    events = read_workflow_events(flow_env[1])
+    event_types = [event["event_type"] for event in events]
+    assert event_types == [
+        "action.selected", "diagnosis.requested", "diagnosis.completed",
+        "ticket.draft_created", "ticket.post_attempted", "ticket.accepted", "ticket.replayed",
+    ]
+    assert all(event["generation"] == generation for event in events)
+    assert all(event["vehicle_id"] == "M333YK47" and event["session_id"] == "S-0005" for event in events)
+    assert all(event["occurred_at"].endswith("Z") for event in events)
+    details = {event["event_type"]: json.loads(event["metadata_json"]) for event in events}
+    assert details["ticket.draft_created"]["recommended_urgency"] == "medium"
+    assert details["ticket.draft_created"]["selected_urgency"] == "low"
+    assert details["ticket.draft_created"]["citations"] == [{"manual": "236.01.01 РК", "pdf_page": 255}]
+    assert "Секретный тестовый фрагмент" not in " ".join(event["metadata_json"] for event in events)
+    assert details["ticket.post_attempted"]["outbound_post"] is True
+    assert details["ticket.accepted"]["ticket_id"] == receipt["ticket_id"] == "TKT-0001"
+    assert details["ticket.replayed"]["outbound_post"] is False
+    assert replay["duplicate"] is True
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def test_workflow_event_failure_does_not_change_confirmation_result(flow_env, monkeypatch):
+    from mechanic import operational_log
+
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    draft = flow.draft(generation, diagnostic, evidence(), urgency="low")
+
+    def fail(*_args, **_kwargs):
+        raise OSError("simulated read-only or unavailable event store")
+
+    monkeypatch.setattr(operational_log, "append_event", fail)
+    receipt = flow.confirm(generation, draft["draft_id"])
+
+    assert receipt["ticket_id"] == "TKT-0001"
+    assert flow.receipts("M333YK47")[0]["state"] == "sent"
+    assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1

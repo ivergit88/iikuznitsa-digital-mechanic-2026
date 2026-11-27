@@ -14,10 +14,12 @@ import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+import time
 
 import httpx
 from .dialogue import describe
 from .compatibility import incompatibility
+from . import operational_log
 
 LOG = logging.getLogger(__name__)
 _LOCKS: dict[str, threading.RLock] = {}
@@ -88,6 +90,7 @@ class Workflow:
                     ON drafts(vehicle_id, created_at);
                 """
             )
+            operational_log.ensure_schema(db)
             # Existing local workspaces may have drafts made before mechanic
             # urgency choices were persisted. Preserve those drafts as policy
             # recommendations by adding a nullable source field.
@@ -128,6 +131,26 @@ class Workflow:
         if row is None:
             raise RuntimeError("Состояние рабочего места недоступно.")
         return row["value"]
+
+    def record_event(
+        self,
+        generation: int | None,
+        vehicle_id: str | None,
+        session_id: str | None,
+        event_type: str,
+        metadata: dict | None = None,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> None:
+        """Write a sanitized observational event without changing workflow results."""
+        try:
+            operational_log.append_event(
+                self.db_path, generation, vehicle_id, session_id, event_type, metadata,
+                connection=connection,
+            )
+        except Exception:
+            # Observability must not change a diagnosis, draft, or committed ticket.
+            pass
 
     def _assert_generation(self, db: sqlite3.Connection, generation: int) -> tuple[str, str]:
         if isinstance(generation, bool) or not isinstance(generation, int):
@@ -187,12 +210,18 @@ class Workflow:
                 db.execute("UPDATE workflow_state SET value=? WHERE key='session_id'", (session_id,))
                 db.execute("UPDATE drafts SET state='revoked', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='draft'")
                 db.execute("DELETE FROM diagnoses")
+            self.record_event(
+                generation, vehicle_id, session_id, "action.selected",
+                {"engine_model": card.get("engine_model")},
+            )
             return generation
 
     def diagnose(self, generation: int) -> dict:
+        started = time.monotonic()
         with self._lock, self._connection() as db:
             with self._transaction(db):
                 vehicle_id, session_id = self._assert_generation(db, generation)
+            self.record_event(generation, vehicle_id, session_id, "diagnosis.requested", {"service": "ml"})
             try:
                 response = httpx.post(
                     self.ml_url + "/diagnose",
@@ -200,14 +229,30 @@ class Workflow:
                     timeout=httpx.Timeout(8.0, connect=2.0),
                 )
             except httpx.TimeoutException as exc:
+                self.record_event(generation, vehicle_id, session_id, "diagnosis.failed", {
+                    "reason": "timeout", "error_type": type(exc).__name__,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                })
                 raise RuntimeError("Сервис диагностики не ответил вовремя. Повторите запрос.") from exc
             except httpx.RequestError as exc:
+                self.record_event(generation, vehicle_id, session_id, "diagnosis.failed", {
+                    "reason": "transport_error", "error_type": type(exc).__name__,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                })
                 raise RuntimeError("Сервис диагностики недоступен. Повторите запрос позже.") from exc
             if response.status_code != 200:
+                self.record_event(generation, vehicle_id, session_id, "diagnosis.failed", {
+                    "reason": "http_error", "http_status": response.status_code,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                })
                 raise RuntimeError("Сервис диагностики отклонил запрос.")
             try:
                 payload = self._assert_diagnostic(response.json(), vehicle_id, session_id)
-            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            except (RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                self.record_event(generation, vehicle_id, session_id, "diagnosis.failed", {
+                    "reason": "invalid_response", "error_type": type(exc).__name__,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                })
                 if isinstance(exc, RuntimeError):
                     raise
                 raise RuntimeError("Сервис диагностики вернул некорректный ответ.") from exc
@@ -219,6 +264,12 @@ class Workflow:
                     "INSERT OR REPLACE INTO diagnoses(generation, vehicle_id, session_id, payload_json) VALUES(?,?,?,?)",
                     (generation, vehicle_id, session_id, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
                 )
+            self.record_event(generation, vehicle_id, session_id, "diagnosis.completed", {
+                "status": payload["status"], "anomaly_type": payload["anomaly_type"],
+                "signal_quality": payload["signal_quality"], "anomaly_score": payload["anomaly_score"],
+                "confidence": payload["confidence"], "model_version": payload["model_version"],
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            })
             return payload
 
     def _trusted_evidence(self, evidence: object, engine: str | None) -> list[dict]:
@@ -334,6 +385,25 @@ class Workflow:
             return f"Механик выбрал {labels[urgency_choice]} приоритет. Это совпадает с рекомендацией помощника. {detail}"
         return f"Механик изменил рекомендацию помощника с {genitive_labels[recommended]} на {labels[urgency_choice]} приоритет. {detail}"
 
+    def _record_draft_event(
+        self, event_type: str, generation: int, vehicle_id: str, session_id: str,
+        draft_id: str, payload: dict, recommended: str, choice: str | None,
+        *, state: str | None = None, ticket_id: str | None = None,
+        connection: sqlite3.Connection,
+    ) -> None:
+        references = payload.get("references", [])
+        self.record_event(generation, vehicle_id, session_id, event_type, {
+            "draft_id": draft_id,
+            "state": state,
+            "ticket_id": ticket_id,
+            "recommended_urgency": recommended,
+            "selected_urgency": payload.get("urgency"),
+            "mechanic_choice": choice is not None,
+            "operations_count": len(payload.get("operations", [])),
+            "spare_parts_count": len(payload.get("spare_parts", [])),
+            "citations": references,
+        }, connection=connection)
+
     def draft(self, generation: int, diagnostic: dict, evidence: list[dict], *, urgency: str | None = None) -> dict:
         if urgency is not None and (not isinstance(urgency, str) or urgency not in _URGENCIES):
             raise ValueError("Недопустимый приоритет механика. Выберите низкий, средний или высокий.")
@@ -362,6 +432,12 @@ class Workflow:
                         raise RuntimeError("По этой проверке есть отправка с неизвестным результатом. Новая отправка заблокирована.")
                     if old["state"] == "sent":
                         old_choice = old["urgency_choice"]
+                        old_payload = json.loads(old["payload_json"])
+                        self._record_draft_event(
+                            "ticket.draft_reused", generation, vehicle_id, session_id,
+                            old["draft_id"], old_payload, recommended_urgency, old_choice,
+                            state="sent", ticket_id=old["ticket_id"], connection=db,
+                        )
                         return {"draft_id":old["draft_id"], "payload":json.loads(old["payload_json"]),
                                 "state":"sent", "ticket_id":old["ticket_id"],
                                 "recommended_urgency":recommended_urgency,
@@ -376,6 +452,11 @@ class Workflow:
                                 stored_choice = urgency
                             elif urgency is not None:
                                 stored_choice = urgency
+                            self._record_draft_event(
+                                "ticket.draft_reused", generation, vehicle_id, session_id,
+                                old["draft_id"], payload, recommended_urgency, stored_choice,
+                                state="draft", connection=db,
+                            )
                             return {
                                 "draft_id": old["draft_id"],
                                 "payload": payload,
@@ -394,6 +475,11 @@ class Workflow:
                 db.execute(
                     "INSERT INTO drafts(draft_id,generation,vehicle_id,session_id,diagnosis_json,evidence_json,payload_json,state,urgency_choice) VALUES(?,?,?,?,?,?,?,'draft',?)",
                     (draft_id, generation, vehicle_id, session_id, diagnostic_json, evidence_json, payload_json, urgency),
+                )
+                self._record_draft_event(
+                    "ticket.draft_revised" if previous else "ticket.draft_created",
+                    generation, vehicle_id, session_id, draft_id, payload,
+                    recommended_urgency, urgency, connection=db,
                 )
                 return {
                     "draft_id": draft_id,
@@ -445,39 +531,75 @@ class Workflow:
         uncertain and is never sent again.
         """
         with self._lock, self._connection() as db:
-            with self._transaction(db):
-                existing = db.execute("SELECT * FROM drafts WHERE draft_id=?", (draft_id,)).fetchone()
-                if existing is None:
-                    raise ValueError("Черновик не найден. Подготовьте и подтвердите заявку заново.")
-                active_pair = self._assert_generation(db, generation)
-                draft_pair = (existing["vehicle_id"], existing["session_id"])
-                if active_pair != draft_pair:
-                    raise ValueError("Выбор изменился. Черновик относится к другой машине или проверке.")
-                if existing["state"] == "sent":
-                    return self._ticket_result(existing["ticket_id"], duplicate=True)
-                if existing["state"] in {"sending", "uncertain"}:
-                    raise RuntimeError("Результат отправки неизвестен. Повторная отправка заблокирована.")
-                row = self._validated_stored_draft(db, draft_id, generation)
-                if row["state"] == "revoked":
-                    raise ValueError("Черновик устарел после смены выбора. Подготовьте новый.")
-                if row["state"] == "rejected":
-                    raise RuntimeError("ТОиР отклонила эту попытку. Автоматический повтор заблокирован.")
-                if row["state"] != "draft":
-                    raise ValueError("Черновик нельзя подтвердить в текущем состоянии.")
-                db.execute(
-                    "UPDATE drafts SET state='sending', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE draft_id=? AND state='draft'",
-                    (draft_id,),
+            existing = None
+            try:
+                with self._transaction(db):
+                    existing = db.execute("SELECT * FROM drafts WHERE draft_id=?", (draft_id,)).fetchone()
+                    if existing is None:
+                        raise ValueError("Черновик не найден. Подготовьте и подтвердите заявку заново.")
+                    active_pair = self._assert_generation(db, generation)
+                    draft_pair = (existing["vehicle_id"], existing["session_id"])
+                    if active_pair != draft_pair:
+                        raise ValueError("Выбор изменился. Черновик относится к другой машине или проверке.")
+                    if existing["state"] == "sent":
+                        payload = json.loads(existing["payload_json"])
+                        self.record_event(generation, *draft_pair, "ticket.replayed", {
+                            "draft_id": draft_id, "ticket_id": existing["ticket_id"], "state": "sent",
+                            "selected_urgency": payload.get("urgency"), "outbound_post": False,
+                        }, connection=db)
+                        return self._ticket_result(existing["ticket_id"], duplicate=True)
+                    if existing["state"] in {"sending", "uncertain"}:
+                        raise RuntimeError("Результат отправки неизвестен. Повторная отправка заблокирована.")
+                    row = self._validated_stored_draft(db, draft_id, generation)
+                    if row["state"] == "revoked":
+                        raise ValueError("Черновик устарел после смены выбора. Подготовьте новый.")
+                    if row["state"] == "rejected":
+                        raise RuntimeError("ТОиР отклонила эту попытку. Автоматический повтор заблокирован.")
+                    if row["state"] != "draft":
+                        raise ValueError("Черновик нельзя подтвердить в текущем состоянии.")
+                    db.execute(
+                        "UPDATE drafts SET state='sending', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE draft_id=? AND state='draft'",
+                        (draft_id,),
+                    )
+            except (ValueError, RuntimeError) as exc:
+                pair = ((existing["vehicle_id"], existing["session_id"]) if existing else
+                        (self._state(db, "vehicle_id") or None, self._state(db, "session_id") or None))
+                error_text = str(exc).casefold()
+                reason = (
+                    "uncertain_prior" if "неизвест" in error_text or "повторная отправка" in error_text else
+                    "rejected_prior" if "отклонила" in error_text else
+                    "missing_draft" if "не найден" in error_text else
+                    "pair_mismatch" if "другой машине" in error_text else
+                    "revoked_draft" if "устарел" in error_text else
+                    "invalid_state" if "текущем состоянии" in error_text else
+                    "validation"
                 )
+                trusted_generation = existing["generation"] if existing else int(self._state(db, "generation"))
+                self.record_event(trusted_generation, pair[0], pair[1], "ticket.confirm_blocked", {
+                    "draft_id": existing["draft_id"] if existing else None, "reason": reason,
+                    "state": existing["state"] if existing is not None else None,
+                    "outbound_post": False,
+                })
+                raise
 
             # Hold a SQLite write reservation while the external request is in flight.
             # A crash releases the reservation but leaves the committed `sending` marker.
             db.execute("BEGIN IMMEDIATE")
+            post_attempted = False
+            outcome_event_saved = False
+            row = None
             try:
                 row = self._validated_stored_draft(db, draft_id, generation)
                 if row["state"] != "sending":
                     db.commit()
                     raise RuntimeError("Попытка отправки уже обработана. Повтор заблокирован.")
                 payload = json.loads(row["payload_json"])
+                self.record_event(generation, row["vehicle_id"], row["session_id"], "ticket.post_attempted", {
+                    "draft_id": draft_id, "selected_urgency": payload.get("urgency"),
+                    "operations_count": len(payload.get("operations", [])),
+                    "citations": payload.get("references", []), "outbound_post": True,
+                }, connection=db)
+                post_attempted = True
                 try:
                     response = httpx.post(
                         self.toir_url + "/tickets",
@@ -489,14 +611,24 @@ class Workflow:
                         "UPDATE drafts SET state='uncertain', error=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE draft_id=?",
                         (type(exc).__name__, draft_id),
                     )
+                    self.record_event(generation, row["vehicle_id"], row["session_id"], "ticket.outcome_uncertain", {
+                        "draft_id": draft_id, "reason": "timeout", "error_type": type(exc).__name__,
+                        "outbound_post": True,
+                    }, connection=db)
                     db.commit()
+                    outcome_event_saved = True
                     raise RuntimeError("Ответ ТОиР не получен. Результат отправки неизвестен; повтор заблокирован.") from exc
                 except httpx.RequestError as exc:
                     db.execute(
                         "UPDATE drafts SET state='uncertain', error=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE draft_id=?",
                         (type(exc).__name__, draft_id),
                     )
+                    self.record_event(generation, row["vehicle_id"], row["session_id"], "ticket.outcome_uncertain", {
+                        "draft_id": draft_id, "reason": "transport_error", "error_type": type(exc).__name__,
+                        "outbound_post": True,
+                    }, connection=db)
                     db.commit()
+                    outcome_event_saved = True
                     raise RuntimeError("Соединение с ТОиР прервано. Результат отправки неизвестен; повтор заблокирован.") from exc
                 if response.status_code == 201:
                     try:
@@ -509,7 +641,12 @@ class Workflow:
                             "UPDATE drafts SET state='sent', ticket_id=?, error=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE draft_id=?",
                             (ticket_id, draft_id),
                         )
+                        self.record_event(generation, row["vehicle_id"], row["session_id"], "ticket.accepted", {
+                            "draft_id": draft_id, "ticket_id": ticket_id,
+                            "selected_urgency": payload.get("urgency"), "outbound_post": True,
+                        }, connection=db)
                         db.commit()
+                        outcome_event_saved = True
                         return self._ticket_result(ticket_id)
                     state, error = "uncertain", "invalid_success_response"
                     message = "ТОиР приняла запрос без корректного номера. Результат неизвестен; повтор заблокирован."
@@ -523,13 +660,35 @@ class Workflow:
                     "UPDATE drafts SET state=?, error=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE draft_id=?",
                     (state, error, draft_id),
                 )
+                if state == "rejected":
+                    self.record_event(generation, row["vehicle_id"], row["session_id"], "ticket.rejected", {
+                        "draft_id": draft_id, "reason": "http_rejected", "http_status": response.status_code,
+                        "outbound_post": True,
+                    }, connection=db)
+                else:
+                    reason = "invalid_success_response" if error == "invalid_success_response" else "http_server_error"
+                    self.record_event(generation, row["vehicle_id"], row["session_id"], "ticket.outcome_uncertain", {
+                        "draft_id": draft_id, "reason": reason, "http_status": response.status_code,
+                        "outbound_post": True,
+                    }, connection=db)
                 db.commit()
-                if state == "uncertain":
-                    raise RuntimeError(message)
+                outcome_event_saved = True
                 raise RuntimeError(message)
-            except BaseException:
+            except BaseException as exc:
                 if db.in_transaction:
                     db.rollback()
+                if post_attempted and not outcome_event_saved:
+                    self.record_event(generation, row["vehicle_id"] if row else None,
+                                      row["session_id"] if row else None, "ticket.outcome_uncertain", {
+                                          "draft_id": draft_id, "reason": "transport_error",
+                                          "error_type": type(exc).__name__, "outbound_post": True,
+                                      })
+                elif not post_attempted and isinstance(exc, (ValueError, RuntimeError)):
+                    self.record_event(generation, row["vehicle_id"] if row else None,
+                                      row["session_id"] if row else None, "ticket.confirm_blocked", {
+                                          "draft_id": draft_id, "reason": "preflight_validation_failed",
+                                          "state": row["state"] if row else "sending", "outbound_post": False,
+                                      })
                 raise
 
     def receipts(self, vehicle_id: str) -> list[dict]:

@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import pymupdf
 from starlette.concurrency import run_in_threadpool
 
-from .dialogue import context_passages, describe, fleet_action, foreign_engine, plan_turn, question_kind, requires_table_check, unresolved_source_conflict
+from .dialogue import observe_model, context_passages, describe, fleet_action, foreign_engine, plan_turn, question_kind, requires_table_check, unresolved_source_conflict
 from .manuals import Manuals
 from .languages import localized_reply, russian_question
 from .compatibility import fuel_classification_conflict, incompatibility
@@ -113,6 +113,52 @@ def library():
         if _index is None:
             _index = Manuals(MATERIALS, RUNTIME / "manuals.sqlite")
     return _index
+
+
+def _log_event(current, generation, event_type, metadata=None, *, vehicle_id=None, session_id=None):
+    flow = getattr(current, "flow", None)
+    recorder = getattr(flow, "record_event", None)
+    if not callable(recorder):
+        return
+    if vehicle_id is None:
+        vehicle_id = (getattr(current, "vehicle", None) or {}).get("vehicle_id")
+    if session_id is None:
+        session_id = getattr(current, "session_id", None)
+    try:
+        recorder(generation, vehicle_id, session_id, event_type, metadata or {})
+    except Exception:
+        pass
+
+
+def _event_observer(current, generation, vehicle_id, session_id):
+    def observe(event_type, metadata=None):
+        _log_event(current, generation, event_type, metadata,
+                   vehicle_id=vehicle_id, session_id=session_id)
+    return observe
+
+
+def _citations(rows):
+    return [
+        {"manual": row["manual"], "pdf_page": row["pdf_page"]}
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("manual"), str)
+        and isinstance(row.get("pdf_page"), int) and not isinstance(row.get("pdf_page"), bool)
+    ]
+
+
+def _draft_block_reason(exc):
+    message = str(exc).casefold()
+    if "руковод" in message or "источник" in message or "операци" in message:
+        return "missing_evidence"
+    if "провер" in message or "диагност" in message or "замер" in message:
+        return "ineligible_diagnosis"
+    if "приоритет" in message:
+        return "invalid_urgency"
+    if "двигател" in message or "несовпад" in message or "класс" in message:
+        return "engine_mismatch"
+    if "неизвест" in message or "повторн" in message:
+        return "uncertain_prior"
+    return "validation"
 
 
 @app.middleware("http")
@@ -247,7 +293,12 @@ async def transcribe(request: Request, response: Response, language: Literal["ru
 
 def diagnose(current, generation):
     with current.lock:
-        current.check(generation)
+        try:
+            current.check(generation)
+        except ValueError:
+            _log_event(current, getattr(current, "generation", None), "diagnosis.failed",
+                       {"reason": "stale_generation", "duration_ms": 0})
+            raise
         current.diagnostic = None
         current.evidence = []
         result = current.flow.diagnose(generation)
@@ -257,7 +308,14 @@ def diagnose(current, generation):
         fuel_conflict = fuel_classification_conflict(engine, result) if result["signal_quality"] != "bad" else None
         if result["status"] == "anomaly" and result["signal_quality"]!="bad" and not mismatch:
             evidence = library().diagnostic_evidence(engine,result)
+            _log_event(current, generation, "evidence.retrieved", {
+                "source": "diagnosis", "count": len(evidence), "citations": _citations(evidence),
+            })
         if fuel_conflict:
+            _log_event(current, generation, "classification.mismatch_guarded", {
+                "guard": "fuel_classification", "anomaly_type": result.get("anomaly_type"),
+                "outbound_post": False,
+            })
             # Keep the raw ML response available for audit while the displayed
             # result carries no anomaly code, title, observation, or procedure.
             safe_result = {
@@ -274,6 +332,10 @@ def diagnose(current, generation):
         current.evidence = evidence
         summary = describe(result,evidence)
         if mismatch:
+            _log_event(current, generation, "classification.mismatch_guarded", {
+                "guard": "engine_symptom", "anomaly_type": result.get("anomaly_type"),
+                "outbound_post": False,
+            })
             summary.update(title="Класс ML требует проверки", hypothesis="", risk=mismatch,
                            next_step="Сверьте модель двигателя и передайте расхождение специалисту диагностики.",
                            quality_note="", can_draft=False)
@@ -291,14 +353,21 @@ def diagnosis(body: LocalizedTurn, request: Request, response: Response):
 
 def draft(current,generation, damaged_insulator=False, urgency=None):
     with current.lock:
-        current.check(generation)
-        if not current.diagnostic or not describe(current.diagnostic,current.evidence)["can_draft"]:
-            raise ValueError("Для заявки требуется пригодная проверка с подтвержденной операцией.")
-        candidate = library().ignition_parts(current.vehicle["engine_model"], current.diagnostic)
-        if damaged_insulator and not candidate:
-            raise ValueError("Руководство не подтверждает эту замену для выбранной проверки.")
-        evidence = current.evidence + candidate if damaged_insulator else current.evidence
-        result = current.flow.draft(generation, current.diagnostic, evidence, urgency=urgency)
+        try:
+            current.check(generation)
+            if not current.diagnostic or not describe(current.diagnostic,current.evidence)["can_draft"]:
+                raise ValueError("Для заявки требуется пригодная проверка с подтвержденной операцией.")
+            candidate = library().ignition_parts(current.vehicle["engine_model"], current.diagnostic)
+            if damaged_insulator and not candidate:
+                raise ValueError("Руководство не подтверждает эту замену для выбранной проверки.")
+            evidence = current.evidence + candidate if damaged_insulator else current.evidence
+            result = current.flow.draft(generation, current.diagnostic, evidence, urgency=urgency)
+        except (ValueError, RuntimeError) as exc:
+            _log_event(current, getattr(current, "generation", generation), "ticket.draft_blocked", {
+                "reason": "stale_generation" if "выбор изменился" in str(exc).casefold() else _draft_block_reason(exc),
+                "outbound_post": False,
+            })
+            raise
         if candidate and result.get("state") != "sent":
             result["inspection_option"] = {"confirmed": damaged_insulator, "evidence": candidate}
         return result
@@ -313,7 +382,13 @@ def preview(body: Inspection, request: Request, response: Response):
 def confirm(body: Confirmation, request: Request, response: Response):
     current = room(request,response)
     with current.lock:
-        current.check(body.generation)
+        try:
+            current.check(body.generation)
+        except ValueError:
+            _log_event(current, getattr(current, "generation", None), "ticket.confirm_blocked", {
+                "reason": "stale_generation", "outbound_post": False,
+            })
+            raise
         return current.flow.confirm(body.generation,body.draft_id)
 
 
@@ -341,6 +416,12 @@ def ask(body: Question, request: Request, response: Response):
     current = room(request,response)
     with current.lock:
         current.check(body.generation)
+        observer = _event_observer(current, body.generation, current.vehicle["vehicle_id"], current.session_id)
+    with observe_model(observer):
+        return _answer_in_room(body, current)
+
+
+def _answer_in_room(body, current):
     translated = russian_question(body.question, body.language, RUNTIME)
     russian = body.model_copy(update={"question": translated})
     reply = answer_question(russian, current)
@@ -352,6 +433,11 @@ def ask(body: Question, request: Request, response: Response):
         result = localized_reply(reply, body.language, RUNTIME)
     with current.lock:
         current.check(body.generation)
+        evidence = result.get("evidence") or result.get("summary", {}).get("evidence") or []
+        _log_event(current, body.generation, "answer.returned", {
+            "result_mode": result.get("mode") or result.get("kind"),
+            "count": len(evidence), "citations": _citations(evidence),
+        })
     if body.language != "ru":
         result["russian_question"] = translated
     return result

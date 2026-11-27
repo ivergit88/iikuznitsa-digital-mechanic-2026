@@ -1,0 +1,6 @@
+{"run": 1, "time": "2026-11-27T07:48:03.943Z", "vehicle_id": "Y652CK98", "session_id": "S-0132", "event": "action.selected", "details": {}}
+{"run": 1, "time": "2026-11-27T07:48:03.958Z", "vehicle_id": "Y652CK98", "session_id": "S-0132", "event": "diagnosis.requested", "details": {"service": "ml"}}
+{"run": 1, "time": "2026-11-27T07:48:04.242Z", "vehicle_id": "Y652CK98", "session_id": "S-0132", "event": "diagnosis.completed", "details": {"anomaly_score": 0.67, "model_version": "mock-v1", "signal_quality": "good", "status": "anomaly", "anomaly_type": "F08", "duration_ms": 266, "confidence": 0.86}}
+{"run": 1, "time": "2026-11-27T07:48:04.251Z", "vehicle_id": "Y652CK98", "session_id": "S-0132", "event": "classification.mismatch_guarded", "details": {"guard": "fuel_classification", "anomaly_type": "F08", "outbound_post": false}}
+{"run": 1, "time": "2026-11-27T07:48:04.265Z", "vehicle_id": "Y652CK98", "session_id": "S-0132", "event": "ticket.draft_blocked", "details": {"reason": "missing_evidence", "outbound_post": false}}
+{"run": 1, "time": "2026-11-27T07:48:04.286Z", "vehicle_id": "Y652CK98", "session_id": "S-0132", "event": "answer.returned", "details": {"count": 0, "result_mode": "classification_conflict", "citations": []}}
