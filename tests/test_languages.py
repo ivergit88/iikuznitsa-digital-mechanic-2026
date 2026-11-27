@@ -1,6 +1,8 @@
 import pytest
 
 from mechanic import languages
+from mechanic.manuals import _YAMZ236_OIL_PRESSURE_ANSWER
+from mechanic.torque import _YAMZ236_ASSEMBLY_ANSWER
 
 
 @pytest.mark.parametrize("language,question", [
@@ -62,3 +64,31 @@ def test_technical_answer_never_displays_a_generated_instruction(monkeypatch, tm
     result = languages.localized_reply(item, "hi", tmp_path)
     assert result["text"] != "गाड़ी चलाकर ले जाएँ।"
     assert result["evidence"] == item["evidence"] and result["original_text"] == item["text"]
+
+
+@pytest.mark.parametrize("language", ["uz", "hi"])
+@pytest.mark.parametrize(("answer_key", "answer"), [
+    (
+        "bearing_yamz236_assembly",
+        _YAMZ236_ASSEMBLY_ANSWER,
+    ),
+    (
+        "yamz236_oil_pressure",
+        _YAMZ236_OIL_PRESSURE_ANSWER,
+    ),
+])
+def test_curated_manual_conflict_translations_preserve_source_numbers(
+    language, answer_key, answer, tmp_path
+):
+    reply = languages.localized_reply({
+        "text": answer,
+        "evidence": [{"answer": answer, "answer_key": answer_key}],
+        "mode": "manual_conflict",
+        "source_conflict": True,
+    }, language, tmp_path)
+
+    assert reply["original_text"] == answer
+    assert reply["mode"] == "manual_conflict"
+    assert reply["source_conflict"] is True
+    assert reply["text"] != languages.TEXT["fallback"][0 if language == "uz" else 1]
+    assert languages.protected_tokens(answer) == languages.protected_tokens(reply["text"])

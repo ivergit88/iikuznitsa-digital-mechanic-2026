@@ -19,7 +19,8 @@ import pymupdf
 from starlette.concurrency import run_in_threadpool
 
 from .dialogue import observe_model, context_passages, describe, fleet_action, foreign_engine, plan_turn, question_kind, requires_table_check, unresolved_source_conflict
-from .manuals import Manuals
+from .manuals import Manuals, is_yamz236_oil_pressure_question
+from .torque import is_bearing_cap_torque_question
 from .languages import localized_reply, russian_question
 from .compatibility import fuel_classification_conflict, incompatibility
 from .plate import MAX_UPLOAD, read_plate
@@ -476,6 +477,21 @@ def answer_question(body, current):
                 "text":"Страницы, подтверждающие обе формулировки, сейчас не прошли проверку. "
                        "Не применяйте правило по ожиданию 15 минут без уточнения у специалиста или изготовителя.",
                 "evidence":[], "mode":"unresolved_conflict",
+            }
+        if engine == "ЯМЗ-236М2" and (
+            is_bearing_cap_torque_question(body.question) or is_yamz236_oil_pressure_question(body.question)
+        ):
+            entries = library().search(engine, body.question, limit=4)
+            if entries and entries[0].get("verified_conflict"):
+                current.last_manual = {"question": body.question}
+                return {
+                    "text": entries[0]["answer"], "evidence": entries,
+                    "mode": "manual_conflict", "source_conflict": True,
+                }
+            return {
+                "text": "Не удалось подтвердить все страницы для этой операции. "
+                        "Сверьте редакцию руководства и обозначение двигателя на табличке.",
+                "evidence": [], "mode": "page_review",
             }
         reported_conflict = unresolved_source_conflict(body.question)
         if reported_conflict:

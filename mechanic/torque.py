@@ -145,17 +145,26 @@ _ENGINE_ALIASES = {
 
 
 def _compact(value: str) -> str:
-    return "".join(character for character in value.casefold() if character.isalnum())
+    return "".join(character for character in value.casefold().replace("ё", "е") if character.isalnum())
 
 
 def is_bearing_cap_torque_question(question: str) -> bool:
-    """Identify the exact F4 main-bearing-cap tightening question family."""
+    """Identify main-bearing-cap torque and pass-count questions."""
     if not isinstance(question, str):
         return False
     folded = question.casefold().replace("ё", "е")
     torque = "момент" in folded and any(term in folded for term in ("затяж", "затян"))
     bearing_caps = "коренн" in folded and "подшип" in folded and "крыш" in folded
-    return torque and bearing_caps
+    pass_count = (
+        "болт" in folded
+        and any(term in folded for term in ("прием", "проход", "этап"))
+    )
+    page_conflict = (
+        "болт" in folded
+        and any(term in folded for term in ("стр. 41", "страниц", "странице"))
+        and any(term in folded for term in ("расход", "противореч", "разниц"))
+    )
+    return bearing_caps and (torque or pass_count or page_conflict)
 
 
 def _mentions_other_engine(question: str, selected_engine: str) -> bool:
@@ -174,6 +183,8 @@ def _page_matches(page_text: str, source: _TorqueSource) -> bool:
 
 
 def bearing_translation_key(evidence):
+    if evidence.get("answer_key") == "bearing_yamz236_assembly":
+        return "bearing_yamz236_assembly"
     for source in _SOURCES.values():
         if (evidence.get("answer") == source.answer and evidence.get("manual") == source.manual
                 and evidence.get("pdf_page") == source.pdf_page):
@@ -181,7 +192,94 @@ def bearing_translation_key(evidence):
     return None
 
 
-def bearing_cap_answer(engine: str, question: str, materials_dir: Path | str) -> dict | None:
+_YAMZ236_ASSEMBLY_ANSWER = (
+    'Для сборки коленвала ЯМЗ-236М2 п. 2.8.17 (стр. 40-41) прямо отсылает к разделу '
+    '"Сборка двигателя"; п. 5.2.9 находится на стр. 248. Для 6-цилиндрового двигателя '
+    'он задает очередность опор 2-3-1-4 и не менее 3 приемов. Пункт 2.8.17 на стр. 41 '
+    'говорит о 2 приемах, поэтому для указанной сборки используйте процедуру раздела '
+    '§5.2.9. Диапазон болтов крышек по Н·м совпадает на стр. 41 и 248: 421-461 Н·м. '
+    'Напечатанные кгс·м расходятся: 43-47 на стр. 41 и 42-46 на стр. 248; используйте '
+    'совпадающий диапазон Н·м. Стяжные болты: 89-118 Н·м на стр. 41 и 90-120 Н·м в '
+    '§5.2.9; для сборки по явной отсылке используйте §5.2.9. Приложение B на стр. 286 '
+    'отдельно приводит вертикальные болты крышек 430-470 Н·м (43-47 кгс·м) и '
+    'горизонтальные 100-120 Н·м (10-12 кгс·м). Это отдельная таблица по ориентации '
+    'крепежа; не переносите ее значения на конкретный стяжной болт без подтверждения '
+    'типа крепежа. Сверьте маркировку крепежа и редакцию РК; при другой модификации '
+    'запросите у изготовителя применимую карту сборки.'
+)
+
+_YAMZ236_ASSEMBLY_PAGES = {
+    40: ("2.8.17", "приустановкеколенчатоговала", "крышеккоренныхподшипников"),
+    41: ("вразделесборкадвигателя", "421461", "дваприема", "стяжныхболтов", "89118"),
+    248: (
+        "5.2.9", "421до461", "неменеечемвтриприема", "втораяопора", "четвертая",
+        "шестицилиндровых", "90до120",
+    ),
+    286: ("приложениеb", "вертикальные", "430470", "горизонтальные", "100120"),
+}
+
+
+def _verified_yamz236_assembly_pages(path: Path) -> list[dict] | None:
+    try:
+        with pymupdf.open(path) as pdf:
+            if len(pdf) != 287:
+                return None
+            pages = {
+                number: pdf[number - 1].get_text("text") or ""
+                for number in _YAMZ236_ASSEMBLY_PAGES
+            }
+    except (OSError, RuntimeError, ValueError):
+        return None
+    for number, markers in _YAMZ236_ASSEMBLY_PAGES.items():
+        compact = _compact(pages[number])
+        if not compact or not all(_compact(marker) in compact for marker in markers):
+            return None
+
+    manual = _YAMZ236.manual
+    engine = ["ЯМЗ-236М2"]
+    rows = [
+        {
+            "manual": manual, "pdf_page": 40,
+            "quote": "Пункт 2.8.17: при установке коленчатого вала и крышек коренных подшипников.",
+            "engines": engine, "source_type": "manual_procedure_conflict",
+            "answer": _YAMZ236_ASSEMBLY_ANSWER,
+            "answer_key": "bearing_yamz236_assembly",
+            "verified_conflict": "bearing_assembly", "source_conflict": True,
+        },
+        {
+            "manual": manual, "pdf_page": 41,
+            "quote": (
+                "Пункт 2.8.17: болты крышек коренных подшипников - 421-461 Н*м "
+                "(43-47 кгс*м), последовательно в два приема; стяжные болты - "
+                "89-118 Н*м (9-12 кгс*м). Пункт отсылает к разделу "
+                "\"Сборка двигателя\"."
+            ),
+            "engines": engine, "source_type": "manual_procedure",
+        },
+        {
+            "manual": manual, "pdf_page": 248,
+            "quote": (
+                "Пункт 5.2.9: болты крышек коренных подшипников затянуть не менее чем "
+                "в три приема моментом 421-461 Н·м (42-46 кгс·м); стяжные болты - "
+                "90-120 Н·м (9-12 кгс·м). Для шестицилиндровых двигателей порядок опор: "
+                "вторая, третья, первая и четвертая."
+            ),
+            "engines": engine, "source_type": "manual_procedure",
+        },
+        {
+            "manual": manual, "pdf_page": 286,
+            "quote": (
+                "Приложение B: болты крепления крышек коренных подшипников - "
+                "вертикальные 430-470 Н·м (43-47 кгс·м), горизонтальные "
+                "100-120 Н·м (10-12 кгс·м)."
+            ),
+            "engines": engine, "source_type": "manual_table",
+        },
+    ]
+    return rows
+
+
+def _single_bearing_cap_answer(engine: str, question: str, materials_dir: Path | str) -> dict | None:
     """Return a cited, engine-scoped bearing-cap torque answer or abstain.
 
     Page numbers refer to physical PDF pages. The exact page markers and page
@@ -216,3 +314,25 @@ def bearing_cap_answer(engine: str, question: str, materials_dir: Path | str) ->
         "pdf_page": source.pdf_page,
         "source_type": source.source_type,
     }
+
+
+def bearing_cap_evidence(engine: str, question: str, materials_dir: Path | str) -> list[dict]:
+    """Return the verified source pages for a bearing-cap tightening answer."""
+    if not isinstance(engine, str) or not isinstance(question, str):
+        return []
+    if not is_bearing_cap_torque_question(question) or _mentions_other_engine(question, engine):
+        return []
+    if engine == "ЯМЗ-236М2":
+        path = Path(materials_dir) / _YAMZ236.filename
+        if not path.is_file():
+            return []
+        rows = _verified_yamz236_assembly_pages(path)
+        return rows or []
+    answer = _single_bearing_cap_answer(engine, question, materials_dir)
+    return [answer] if answer is not None else []
+
+
+def bearing_cap_answer(engine: str, question: str, materials_dir: Path | str) -> dict | None:
+    """Return the grounded answer row; use :func:`bearing_cap_evidence` for all citations."""
+    rows = bearing_cap_evidence(engine, question, materials_dir)
+    return rows[0] if rows else None

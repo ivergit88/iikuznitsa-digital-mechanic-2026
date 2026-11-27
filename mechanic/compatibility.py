@@ -11,6 +11,7 @@ _DIESEL_ENGINES = frozenset({"ЯМЗ-236М2", "ЯМЗ-536"})
 # The supplied fleet materials identify these ZMZ variants as petrol. Keep the
 # set limited to models in those materials; unknown engines are not guessed.
 _PETROL_ENGINES = frozenset({"ЗМЗ-5234.10", "ЗМЗ-40904.10", "ЗМЗ-40905.10"})
+FLEET_ENGINES = _DIESEL_ENGINES | _PETROL_ENGINES
 
 # F08 is the only ML class explicitly described by the supplied data as diesel
 # fuel delivery. Other codes need a concrete diesel-specific claim in the

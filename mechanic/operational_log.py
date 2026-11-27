@@ -6,6 +6,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+from .compatibility import FLEET_ENGINES
 
 EVENT_FIELDS = {
     "answer.returned": {"result_mode", "count", "citations"},
@@ -33,10 +34,11 @@ EVENT_FIELDS = {
 _STRING_FIELDS = {
     "result_mode", "service", "status", "anomaly_type", "signal_quality", "model_version", "reason", "error_type",
     "guard", "source", "step", "model", "draft_id", "recommended_urgency", "selected_urgency",
-    "state", "ticket_id",
+    "state", "ticket_id", "engine_model",
 }
 _ENUM_VALUES = {
-    "result_mode": {"model", "scope", "guard", "diagnosis", "draft", "history", "source_conflict", "classification_conflict", "unresolved_conflict", "search", "page_review", "busy", "unavailable", "ocr_navigation"},
+    "engine_model": FLEET_ENGINES,
+    "result_mode": {"model", "manual_conflict", "scope", "guard", "diagnosis", "draft", "history", "source_conflict", "classification_conflict", "unresolved_conflict", "search", "page_review", "busy", "unavailable", "ocr_navigation"},
     "service": {"ml"},
     "status": {"normal", "anomaly", "check_failed", "classification_conflict"},
     "signal_quality": {"good", "warning", "bad"},

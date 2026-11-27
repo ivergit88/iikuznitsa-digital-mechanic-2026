@@ -139,6 +139,7 @@ _F02_536_PAGES = (
      "При низком давлении масла проверить его эталонным манометром или диагностическим прибором; при необходимости заменить датчик или указатель."),
 )
 _YAMZ236_RE_MANUAL = "236-3902150-Б РЭ (2010, 172 стр.)"
+_YAMZ236_RK_MANUAL = "236.01.01 РК (2014, 287 стр.)"
 _YAMZ236_RE_ENGINE = "ЯМЗ-236М2"
 _YAMZ236_RE_SHA256 = "4268a9519e02a668a826fe6d154de0360f6767015868ca2de7410ba570d73dd1"
 _YAMZ236_ANGLE_SPECIFICATION = {
@@ -156,6 +157,152 @@ _YAMZ236_ANGLE_TOLERANCE_ANSWER = (
     "Руководство указывает номинальный установочный угол 15° для ЯМЗ-236М2. "
     "Допустимое отклонение от этого значения в таблице не указано."
 )
+_YAMZ236_OIL_PRESSURE_ANSWER = (
+    "Для ЯМЗ-236М2 техническая таблица ремонтного руководства на стр. 12 указывает "
+    "400-730 кПа при номинальных оборотах; температуру масла на этой странице не "
+    "уточняет. Руководство по эксплуатации на стр. 19: для прогретого двигателя при "
+    "2100 об/мин - 400-700 кПа; при минимальном холостом ходе - не менее 100 кПа. "
+    "После длительной эксплуатации допускается не ниже 300 кПа при номинальной частоте "
+    "и не ниже 50 кПа при минимальной. Раздел испытаний ремонтного руководства §6.3.6 "
+    "на стр. 267 задает для масла 80-100 °C диапазон 400-700 кПа при номинальной "
+    "частоте и не менее 100 кПа при минимальной; при холодной обкатке масло должно "
+    "быть не ниже 60 °C. Это разные условия; руководство не объясняет разницу верхней "
+    "границы 700/730. Для проверки прогретого двигателя при 2100 об/мин используйте "
+    "условие стр. 19 и не переносите его на другой режим или вариант двигателя."
+)
+_YAMZ236_OIL_SOURCES = (
+    {
+        "manual": _YAMZ236_RE_MANUAL,
+        "filename": "ЯМЗ_236_руководство по эксплуатации.pdf",
+        "pdf_page": 19,
+        "page_count": 172,
+        "markers": (
+            "давлениемасланапрогретомдвигателе", "400700", "2100обмин",
+            "100кпа", "последлительнойэксплуатации", "300кпа", "50кпа",
+        ),
+        "quote": (
+            "Давление масла на прогретом двигателе: 400-700 кПа (4-7 кгс/см2) "
+            "при 2100 об/мин; при минимальной частоте холостого хода не менее "
+            "100 кПа. После длительной эксплуатации допускается не ниже 300 кПа "
+            "при номинальной частоте и не ниже 50 кПа при минимальной."
+        ),
+        "source_type": "manual_operating_limit",
+    },
+    {
+        "manual": _YAMZ236_RK_MANUAL,
+        "filename": "ЯМЗ_236_руководство по РЕМОНТУ.pdf",
+        "pdf_page": 12,
+        "page_count": 287,
+        "markers": (
+            "показателимоделидвигателей", "ямз236м2", "давлениевмаслянойсистеме",
+            "номинальныхоборотах", "400730", "10010",
+        ),
+        "quote": (
+            "Таблица показателей включает ЯМЗ-236М2; давление в масляной системе "
+            "при номинальных оборотах - 400-730 кПа (4-7,3 кгс/см2), при минимальных "
+            "оборотах холостого хода не менее 100 кПа. Температура масла на странице "
+            "не указана."
+        ),
+        "source_type": "manual_spec_table",
+    },
+    {
+        "manual": _YAMZ236_RK_MANUAL,
+        "filename": "ЯМЗ_236_руководство по РЕМОНТУ.pdf",
+        "pdf_page": 267,
+        "page_count": 287,
+        "markers": (
+            "6.3.6", "давлениемаславмагистрали", "температуремасла80100",
+            "400700", "номинальнойчастоте2вращения", "100кпа", "холоднойобкатки", "нениже60",
+        ),
+        "quote": (
+            "Пункт 6.3.6: давление масла при температуре масла 80-100 °C должно "
+            "быть 400-700 кПа при номинальной частоте вращения и не менее 100 кПа "
+            "при минимальной; в начале холодной обкатки температура масла не ниже 60 °C."
+        ),
+        "source_type": "manual_test_procedure",
+    },
+)
+
+
+def is_yamz236_oil_pressure_question(question: str) -> bool:
+    """Recognize only norm/comparison questions about oil pressure, not diagnosis."""
+    if not isinstance(question, str):
+        return False
+    folded = question.casefold().replace("ё", "е")
+    compact = "".join(character for character in folded if character.isalnum())
+    if "давлен" not in folded or not any(term in folded for term in ("масл", "смазк")):
+        return False
+    if re.search(r"(?:ямз|змз)[-\s]*\d{3,5}[а-я0-9.]*", folded):
+        mentioned = re.findall(r"(?:ямз|змз)[-\s]*\d{3,5}[а-я0-9.]*", folded)
+        if any("236м2" not in "".join(character for character in model if character.isalnum())
+               for model in mentioned):
+            return False
+    if any(alias in compact for alias in (
+        "238м2", "238ам2", "238вм", "238гм2", "238км2", "236гм2", "536",
+        "змз523410", "змз40904", "змз40905",
+    )):
+        return False
+    if any(term in folded for term in (
+        "клапан", "открытия", "низк", "понижен", "падает", "причин", "провер",
+        "измер", "диагност", "манометр", "неисправ", "замен", "устран", "стуч",
+    )):
+        return False
+    return (
+        any(term in folded for term in (
+            "норм", "диапаз", "предел", "должн", "значен", "сравн", "разниц",
+            "номинальн", "прогрет", "сколько", "какое", "какие", "руковод",
+        ))
+        or any(number in compact for number in ("400", "700", "730"))
+    )
+
+
+def _verified_yamz236_oil_pressure(paths: dict[str, Path]) -> list[dict]:
+    by_manual = {}
+    for source in _YAMZ236_OIL_SOURCES:
+        by_manual.setdefault(source["manual"], []).append(source)
+    for manual, sources in by_manual.items():
+        path = paths.get(manual)
+        if path is None or not path.is_file():
+            return []
+        expected_count = sources[0]["page_count"]
+        if any(source["page_count"] != expected_count for source in sources):
+            return []
+        try:
+            with pymupdf.open(path) as pdf:
+                if len(pdf) != expected_count:
+                    return []
+                for source in sources:
+                    page_text = pdf[source["pdf_page"] - 1].get_text("text") or ""
+                    compact = "".join(character for character in page_text.casefold().replace("ё", "е") if character.isalnum())
+                    markers = (
+                        "".join(character for character in marker.casefold().replace("ё", "е") if character.isalnum())
+                        for marker in source["markers"]
+                    )
+                    if not compact or not all(marker in compact for marker in markers):
+                        return []
+        except (OSError, RuntimeError, ValueError):
+            return []
+
+    rows = []
+    for source in _YAMZ236_OIL_SOURCES:
+        row = {
+            "manual": source["manual"],
+            "pdf_page": source["pdf_page"],
+            "engines": ["ЯМЗ-236М2"],
+            "quote": source["quote"],
+            "source_type": source["source_type"],
+        }
+        rows.append(row)
+    # The repair-manual specification leads the comparison; the user can open
+    # its page and the operating/test pages that state the different conditions.
+    rows.sort(key=lambda row: {12: 0, 19: 1, 267: 2}[row["pdf_page"]])
+    rows[0].update({
+        "answer": _YAMZ236_OIL_PRESSURE_ANSWER,
+        "answer_key": "yamz236_oil_pressure",
+        "verified_conflict": "oil_pressure",
+        "source_conflict": True,
+    })
+    return rows
 
 
 class Manuals:
@@ -431,10 +578,13 @@ class Manuals:
             # Do not fall through to a single FTS hit if the two known originals
             # are missing, altered, or no longer contain both wordings.
             return verified_yamz236_conflict(self._paths)[:limit]
-        from .torque import bearing_cap_answer, is_bearing_cap_torque_question
+        if engine == "ЯМЗ-236М2" and is_yamz236_oil_pressure_question(query):
+            evidence = _verified_yamz236_oil_pressure(self._paths)
+            return evidence if len(evidence) <= limit else []
+        from .torque import bearing_cap_evidence, is_bearing_cap_torque_question
         if is_bearing_cap_torque_question(query):
-            answer = bearing_cap_answer(engine, query, self.materials_dir)
-            return [answer][:limit] if answer is not None else []
+            evidence = bearing_cap_evidence(engine, query, self.materials_dir)
+            return evidence if len(evidence) <= limit else []
         terms = [term for term in _TOKEN.findall(query) if term.casefold() not in _STOPWORDS]
         if not terms:
             return []

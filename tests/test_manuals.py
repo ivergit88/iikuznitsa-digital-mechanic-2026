@@ -208,11 +208,92 @@ def test_bearing_cap_answer_is_returned_from_dedicated_handler(manual_sources, t
         "engines": ["ЯМЗ-236М2"], "quote": "проверенная таблица",
         "answer": "проверенное значение", "source_type": "manual_table",
     }
-    monkeypatch.setattr(torque, "bearing_cap_answer", lambda engine, question, materials: expected)
+    monkeypatch.setattr(torque, "bearing_cap_evidence", lambda engine, question, materials: [expected])
 
     result = manuals.search("ЯМЗ-236М2", "Какой момент затяжки крышек коренных подшипников?")
 
     assert result == [expected]
+
+
+def test_yamz236_bearing_conflict_returns_all_physical_pages_in_search(manual_sources, tmp_path):
+    make_pdf(manual_sources / YAMZ236_RK, {
+        40: "2.8.17 При установке коленчатого вала и крышек коренных подшипников.",
+        41: "В соответствии с моментом, указанным в разделе Сборка двигателя: болты крепления крышек 421-461 Н*м (43-47 кгс*м), в два приема; стяжных болтов 89-118 Н*м.",
+        248: "5.2.9 Болты крепления крышек коренных подшипников 421 до 461 Нм; не менее чем в три приема; вторая опора, третья, первая и четвертая опоры для шестицилиндровых двигателей; стяжные болты 90 до 120 Нм.",
+        286: "Приложение B. Болты крепления крышек коренных подшипников: вертикальные 430-470 Н·м (43-47); горизонтальные 100-120 Н·м (10-12).",
+        287: "Конец руководства.",
+    })
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search(
+        "ЯМЗ-236М2",
+        "Болты крышек коренных подшипников: стр. 41 и 248 расходятся. Сколько приёмов?",
+    )
+
+    assert [row["pdf_page"] for row in hits] == [40, 41, 248, 286]
+    assert hits[0]["verified_conflict"] == "bearing_assembly"
+    assert hits[0]["source_conflict"] is True
+    assert "используйте" in hits[0]["answer"].casefold()
+    assert "421-461 Н·м" in hits[0]["answer"]
+    assert "2-3-1-4" in hits[0]["answer"]
+    assert manuals.search(
+        "ЯМЗ-236М2",
+        "Болты крышек коренных подшипников: стр. 41 и 248 расходятся. Сколько приёмов?",
+        limit=3,
+    ) == []
+
+
+def test_yamz236_oil_pressure_conflict_returns_each_context_and_page(manual_sources, tmp_path):
+    make_pdf(manual_sources / YAMZ236_RK, {
+        12: "Показатели. Модели двигателей ЯМЗ-236М2 ЯМЗ-238М2. Давление в масляной системе, кПа при номинальных оборотах: 400-730; при минимальных оборотах холостого хода не менее 100 (1,0).",
+        287: "Конец руководства.",
+        # The source PDF's extracted text contains a superscript footnote 2
+        # between "частоте" and "вращения".
+        267: "6.3.6 Давление масла в магистрали при температуре масла 80-100°C должно быть 400-700 кПа при номинальной частоте 2 вращения и не менее 100 кПа при минимальной частоте холостого хода. В начале холодной обкатки температура масла не ниже 60°C.",
+    })
+    make_pdf(manual_sources / YAMZ236_RE, {
+        19: "Давление масла на прогретом двигателе должно быть 400-700 кПа при 2100 об/мин и не менее 100 кПа при минимальной частоте вращения холостого хода. После длительной эксплуатации допускается не ниже 300 кПа на номинальной частоте и не ниже 50 кПа на минимальной частоте.",
+        172: "Конец руководства.",
+    })
+    manuals = Manuals(manual_sources, tmp_path / "manuals.sqlite3")
+
+    hits = manuals.search(
+        "ЯМЗ-236М2",
+        "Сравни нормы давления масла 400-730 и 400-700 кПа для ЯМЗ-236М2.",
+    )
+
+    assert [(row["manual"], row["pdf_page"]) for row in hits] == [
+        ("236.01.01 РК (2014, 287 стр.)", 12),
+        ("236-3902150-Б РЭ (2010, 172 стр.)", 19),
+        ("236.01.01 РК (2014, 287 стр.)", 267),
+    ]
+    assert hits[0]["verified_conflict"] == "oil_pressure"
+    assert hits[0]["source_conflict"] is True
+    answer = hits[0]["answer"]
+    for phrase in ("400-730", "400-700", "2100 об/мин", "80-100 °C", "300 кПа", "50 кПа", "температуру масла на этой странице не уточняет"):
+        assert phrase in answer
+    assert manuals.search(
+        "ЯМЗ-236М2",
+        "Сравни нормы давления масла 400-730 и 400-700 кПа для ЯМЗ-236М2.",
+        limit=2,
+    ) == []
+
+
+@pytest.mark.parametrize("query", [
+    "Какое давление масла в норме?",
+    "Сравни давление масла ЯМЗ-236М2 по страницам 12 и 19.",
+])
+def test_yamz236_oil_pressure_recognizer_accepts_norm_and_comparison_queries(query):
+    assert manuals_module.is_yamz236_oil_pressure_question(query)
+
+
+@pytest.mark.parametrize("query", [
+    "Низкое давление масла, как проверить манометр?",
+    "Сравни давление масла ЯМЗ-238М2.",
+    "Какое давление открытия редукционного клапана масляного насоса?",
+])
+def test_yamz236_oil_pressure_recognizer_rejects_troubleshooting_variants_and_valves(query):
+    assert not manuals_module.is_yamz236_oil_pressure_question(query)
 
 
 def test_diagnostic_evidence_has_curated_f08_pages_and_operations(manual_sources, tmp_path):

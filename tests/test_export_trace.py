@@ -4,8 +4,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mechanic.operational_log import sanitize
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "export_trace.py"
+
+
+def test_selected_trace_includes_only_supported_engine_designations():
+    for engine in ("ЯМЗ-236М2", "ЗМЗ-5234.10"):
+        assert sanitize("action.selected", {"engine_model": engine}) == {"engine_model": engine}
+    assert sanitize("action.selected", {"engine_model": "посторонний текст"}) == {}
 
 
 def test_operator_exports_only_matching_trace_and_keeps_workspace_private(tmp_path):
