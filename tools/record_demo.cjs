@@ -7,6 +7,7 @@ const path = require("node:path");
 const {spawnSync} = require("node:child_process");
 const {performance} = require("node:perf_hooks");
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const {CUES, synthesize} = require("./demo_narration.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const APP_URL = (process.env.DEMO_URL || "http://127.0.0.1:8750").replace(/\/$/, "");
@@ -95,32 +96,51 @@ function requireTraceEvents(lines, required, label) {
   return events;
 }
 
-const videoCheck = String.raw`
-import json, sys
-import av
-
-path = sys.argv[1]
-with av.open(path) as container:
-    videos = [stream for stream in container.streams if stream.type == "video"]
-    audios = [stream for stream in container.streams if stream.type == "audio"]
-    if len(videos) != 1:
-        raise SystemExit(f"expected one video stream, found {len(videos)}")
-    if audios:
-        raise SystemExit(f"expected a silent browser take, found {len(audios)} audio streams")
-    stream = videos[0]
-    duration = float(container.duration / av.time_base) if container.duration is not None else None
-    if duration is None and stream.duration is not None:
-        duration = float(stream.duration * stream.time_base)
-    if duration is None or duration <= 0 or duration > 180:
-        raise SystemExit(f"video duration is invalid or exceeds 180 seconds: {duration}")
-    frames = sum(1 for _ in container.decode(stream))
-    if frames < 2:
-        raise SystemExit(f"video has too few decoded frames: {frames}")
-    codec = stream.codec_context.name
-    if codec not in {"vp8", "vp9", "av1"}:
-        raise SystemExit(f"unexpected browser video codec: {codec}")
-    print(json.dumps({"duration_s": round(duration, 3), "video_codec": codec,
-                      "audio_streams": len(audios), "decoded_frames": frames}, ensure_ascii=False))
+const muxScript = String.raw`
+import av, hashlib, json, sys
+from pathlib import Path
+source=Path(sys.argv[1]); voice=Path(sys.argv[2]); destination=Path(sys.argv[3])
+audio_offset=float(sys.argv[4])
+video=av.open(str(source)); audio=av.open(str(voice)); output=av.open(str(destination),"w",format="webm")
+vin=next(s for s in video.streams if s.type=="video"); ain=next(s for s in audio.streams if s.type=="audio")
+vout=output.add_stream_from_template(vin); aout=output.add_stream_from_template(ain)
+packets=[]
+for stream,target in ((vin,vout),(ain,aout)):
+    container=video if stream.type=="video" else audio
+    for packet in container.demux(stream):
+        if packet.dts is None: continue
+        if stream.type=="audio":
+            offset_ticks=round(audio_offset/packet.time_base)
+            packet.dts+=offset_ticks
+            if packet.pts is not None: packet.pts+=offset_ticks
+        timestamp=float(packet.dts*packet.time_base)
+        packet.stream=target
+        packets.append((timestamp,packet))
+for _,packet in sorted(packets,key=lambda item:item[0]): output.mux(packet)
+output.close(); video.close(); audio.close()
+check=av.open(str(destination)); v=next(s for s in check.streams if s.type=="video"); a=next(s for s in check.streams if s.type=="audio")
+duration=float(check.duration/av.time_base); frame_count=0; mismatch=None
+with av.open(str(source)) as original, av.open(str(destination)) as result:
+    old=iter(original.decode(video=0)); new=iter(result.decode(video=0))
+    while True:
+        try: left=next(old)
+        except StopIteration:
+            try: next(new); mismatch="mux has extra video frames"
+            except StopIteration: pass
+            break
+        try: right=next(new)
+        except StopIteration: mismatch="mux is missing video frames"; break
+        if hashlib.sha256(left.to_ndarray(format="rgb24").tobytes()).digest()!=hashlib.sha256(right.to_ndarray(format="rgb24").tobytes()).digest():
+            mismatch=f"video frame {frame_count} changed"; break
+        frame_count+=1
+if mismatch: raise SystemExit(mismatch)
+if len(check.streams.video)!=1 or len(check.streams.audio)!=1: raise SystemExit("expected one video and one audio stream")
+if v.codec_context.name not in {"vp8","vp9","av1"}: raise SystemExit(f"unexpected browser video codec: {v.codec_context.name}")
+if a.codec_context.name!="opus": raise SystemExit(f"audio is not live Opus: {a.codec_context.name}")
+if duration<=0 or duration>180: raise SystemExit(f"muxed video exceeds 180 seconds: {duration}")
+print(json.dumps({"duration_s":duration,"video_codec":v.codec_context.name,"audio_codec":a.codec_context.name,
+ "audio_rate":a.rate,"frames_verified_identical":frame_count,"file_bytes":destination.stat().st_size},ensure_ascii=False))
+check.close()
 `;
 
 async function verifyLocalModel() {
@@ -135,6 +155,7 @@ async function verifyLocalModel() {
 
 async function main() {
   fs.mkdirSync(OUTPUT, {recursive: true});
+  const {clips: narrationClips, plan: narrationPlan} = synthesize({outputDir: OUTPUT});
   const health = await fetch(`${APP_URL}/health`, {signal: AbortSignal.timeout(4000)});
   must(health.ok, `Product server is not healthy at ${APP_URL}.`);
   const healthBody = await health.json();
@@ -146,7 +167,12 @@ async function main() {
   const mark = name => { marks[name] = +((performance.now() - started) / 1000).toFixed(3); };
   const observed = {askUrl: null, askMethod: null, askQuestion: null, manualPageRequests: 0};
   const pageErrors = [];
-  const browser = await chromium.launch({headless: true});
+  const speech = [];
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.BROWSER_EXECUTABLE,
+    args: ["--autoplay-policy=no-user-gesture-required"],
+  });
   let context;
   let videoPath;
   let ticketId;
@@ -159,6 +185,7 @@ async function main() {
   let diagnosisFuelMismatch;
   let modelCall;
   let videoProof;
+  let audioProof;
   try {
     context = await browser.newContext({
       viewport: VIEWPORT,
@@ -166,6 +193,7 @@ async function main() {
       reducedMotion: "reduce",
       recordVideo: {dir: OUTPUT, size: VIEWPORT},
     });
+    const videoStart = performance.now();
     const page = await context.newPage();
     page.setDefaultTimeout(12000);
     page.on("pageerror", error => pageErrors.push(error.message));
@@ -181,10 +209,50 @@ async function main() {
     await page.route("**/manual/page**", route => route.abort("blockedbyclient"));
 
     await page.goto(APP_URL, {waitUntil: "domcontentloaded"});
+    const cuePayload = narrationClips.map(clip => [clip.key, fs.readFileSync(clip.file).toString("base64")]);
+    await page.evaluate(async cues => {
+      const context = new AudioContext({latencyHint: "interactive"});
+      const destination = context.createMediaStreamDestination();
+      await context.resume();
+      const mimeType = "audio/webm;codecs=opus";
+      if (!MediaRecorder.isTypeSupported(mimeType)) throw new Error(`Browser cannot record ${mimeType}.`);
+      const recorder = new MediaRecorder(destination.stream, {mimeType, audioBitsPerSecond: 128000});
+      const chunks = [];
+      recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+      const buffers = {};
+      for (const [key, encoded] of cues) {
+        const raw = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
+        buffers[key] = await context.decodeAudioData(raw.buffer);
+      }
+      // Keep the capture clock running through pauses, including the live model call.
+      const silence = context.createConstantSource();
+      silence.offset.value = 0;
+      silence.connect(destination);
+      recorder.start(1000);
+      silence.start();
+      window.__voiceCapture = {context, destination, recorder, chunks, buffers};
+      window.__recordingEpoch = performance.now();
+    }, cuePayload);
+    const audioOffset = (performance.now() - videoStart) / 1000;
+    const say = async key => {
+      const cue = CUES.find(item => item[0] === key);
+      must(cue, `Unknown narration cue: ${key}`);
+      const timing = await page.evaluate(cueKey => new Promise((resolve, reject) => {
+        const state = window.__voiceCapture;
+        const buffer = state.buffers[cueKey];
+        if (!buffer) return reject(new Error(`No prepared narration cue for ${cueKey}`));
+        const source = state.context.createBufferSource();
+        source.buffer = buffer;
+        source.connect(state.destination);
+        const start = +((performance.now() - window.__recordingEpoch) / 1000).toFixed(3);
+        source.onended = () => resolve({start, end: +((performance.now() - window.__recordingEpoch) / 1000).toFixed(3)});
+        source.start();
+      }), key);
+      speech.push({key, text: cue[1], ...timing});
+    };
     await page.locator("#vehicle option[value='M333YK47']").waitFor({state: "attached", timeout: 20000});
     await selectCase(page, "M333YK47", "S-0005");
     mark("workbenchReady");
-    await pause(450);
 
     const s1 = await diagnose(page);
     diagnosisS1 = s1.body;
@@ -196,7 +264,7 @@ async function main() {
     await page.getByRole("heading", {name: "Возможен ранний впрыск топлива"}).waitFor();
     await page.locator("#inspectionForm").waitFor({state: "visible"});
     mark("s1Verdict");
-    await pause(700);
+    await say("s1");
 
     const mismatchMarks = page.locator("#inspectionForm").getByLabel("Метки не совпали", {exact: true});
     await mismatchMarks.check();
@@ -207,7 +275,7 @@ async function main() {
     must(inspectionResult.body.draft_available === true, "Saving mismatched marks did not unlock the work draft.");
     await page.getByText("Сохранено: метки не совпали.", {exact: true}).waitFor();
     mark("inspectionSaved");
-    await pause(650);
+    await say("inspection");
 
     const question = "Как проверить угол опережения впрыска топлива?";
     const questionBox = page.getByLabel("Вопрос по руководству", {exact: true});
@@ -226,7 +294,7 @@ async function main() {
     await page.locator("#conversation").getByText(answer.text, {exact: true}).waitFor();
     await page.locator("#conversation .refs button").last().waitFor({state: "visible"});
     mark("modelAnswer");
-    await pause(900);
+    await say("answer");
 
     const initialDraft = await responseAfter(page, "/api/draft", () =>
       page.locator("#verdict").getByRole("button", {name: "Подготовить заявку", exact: true}).click());
@@ -249,7 +317,6 @@ async function main() {
     must((await page.locator("#draft").innerText()).includes("Подготовить заявку") === false,
       "The draft view did not replace the preparation action.");
     mark("draftPrepared");
-    await pause(900);
 
     const revised = await responseAfter(page, "/api/draft", () => urgency.selectOption("high"));
     draftUpdate = revised.body;
@@ -257,7 +324,7 @@ async function main() {
     must(draftUpdate.recommended_urgency === "medium", "The draft's original recommendation was not retained.");
     await page.getByText("До выпуска в рейс.", {exact: true}).waitFor();
     mark("urgencySet");
-    await pause(800);
+    await say("priorityHigh");
 
     const receipt = await responseAfter(page, "/api/confirm", () =>
       page.locator("#draft").getByRole("button", {name: "Подтвердить и отправить", exact: true}).click());
@@ -266,7 +333,7 @@ async function main() {
     await page.getByText(`Заявка принята · ${ticketId}`, {exact: true}).waitFor();
     mark("receipt");
     must(marks.modelAnswer < marks.receipt, "The Qwen angle answer did not arrive before the receipt.");
-    await pause(900);
+    await say("receipt");
 
     const travelQuestion = "Можно ли своим ходом перегнать машину на базу?";
     await page.getByLabel("Вопрос по руководству", {exact: true}).fill(travelQuestion);
@@ -278,7 +345,7 @@ async function main() {
       "S2 did not keep the travel decision with OTK.");
     await page.locator("#conversation").getByText(travelAnswer.text, {exact: true}).waitFor();
     mark("s2TravelGuard");
-    await pause(650);
+    await say("travelGuard");
 
     await selectCase(page, "P456AT178", "S-0003");
     const s3 = await diagnose(page);
@@ -287,7 +354,7 @@ async function main() {
       "P456AT178/S-0003 did not produce the failed acoustic recording case.");
     await page.locator("#verdict").getByText("Повторите акустический замер.", {exact: true}).waitFor();
     mark("s3FailedRecording");
-    await pause(900);
+    await say("s3");
 
     await selectCase(page, "Y652CK98", "S-0132");
     const fuel = await diagnose(page);
@@ -303,7 +370,7 @@ async function main() {
     must(await page.locator("#verdict .source-link, #verdict .draftbtn").count() === 0,
       "The fuel mismatch displayed a manual source or draft action.");
     mark("fuelMismatchGuarded");
-    await pause(1300);
+    await say("mismatch");
 
     must(observed.manualPageRequests === 0, "A manual page image was requested during the recording.");
     must(pageErrors.length === 0, `The browser reported page errors: ${pageErrors.join("; ")}`);
@@ -312,25 +379,55 @@ async function main() {
     modelCall = usageRows[0];
     must(modelCall.model === MODEL_NAME && Number.isFinite(modelCall.input) && Number.isFinite(modelCall.output) &&
       Number.isFinite(modelCall.seconds), "The Qwen usage row did not contain model, token counts, and elapsed time.");
+    must(speech.length === narrationClips.length, "The live narration did not play every prepared cue.");
 
     const demoElapsedSeconds = +((performance.now() - started) / 1000).toFixed(3);
     mark("procedureComplete");
     must(demoElapsedSeconds < MAX_VIDEO_SECONDS, `The demo exceeded ${MAX_VIDEO_SECONDS}s.`);
+    const liveAudio = await page.evaluate(() => new Promise((resolve, reject) => {
+      const state = window.__voiceCapture;
+      state.recorder.onerror = event => reject(new Error(event.error?.message || "Audio recording error"));
+      state.recorder.onstop = async () => {
+        try {
+          const blob = new Blob(state.chunks, {type: state.recorder.mimeType});
+          const base64 = await new Promise((res, rej) => {
+            const reader = new FileReader();
+            reader.onload = () => res(String(reader.result).split(",")[1]);
+            reader.onerror = () => rej(reader.error || new Error("Could not read the recorded narration."));
+            reader.readAsDataURL(blob);
+          });
+          await state.context.close();
+          resolve({base64, type: blob.type});
+        } catch (error) { reject(error); }
+      };
+      state.recorder.stop();
+    }));
+    must(liveAudio.base64 && liveAudio.type.includes("audio/webm"),
+      `Live narration recording failed: ${liveAudio.type}`);
+    const audioPath = path.join(OUTPUT, "live-narration.webm");
+    fs.writeFileSync(audioPath, Buffer.from(liveAudio.base64, "base64"));
     const video = page.video();
     await context.close();
     const rawVideoPath = await video.path();
-    videoPath = path.join(OUTPUT, "digital-mechanic-candidate.webm");
-    await video.saveAs(videoPath);
+    const screenVideoPath = path.join(OUTPUT, "screen-continuous.webm");
+    await video.saveAs(screenVideoPath);
     await browser.close();
     context = null;
 
-    const checked = spawnSync(PYTHON, ["-c", videoCheck, videoPath], {encoding: "utf8", timeout: 90000});
+    const muxScriptPath = path.join(OUTPUT, "mux_verify.py");
+    videoPath = path.join(OUTPUT, "digital-mechanic-candidate.webm");
+    fs.writeFileSync(muxScriptPath, muxScript, "utf8");
+    const checked = spawnSync(PYTHON, [muxScriptPath, screenVideoPath, audioPath, videoPath, String(audioOffset)],
+      {encoding: "utf8", timeout: 90000});
     if (checked.error || checked.status !== 0) {
-      throw new Error(`PyAV video verification failed: ${checked.error?.message || checked.stderr || checked.stdout}`);
+      throw new Error(`Continuous audio mux/frame verification failed: ${checked.error?.message || checked.stderr || checked.stdout}`);
     }
     videoProof = JSON.parse(checked.stdout.trim().split(/\r?\n/).at(-1));
-    must(videoProof.duration_s <= MAX_VIDEO_SECONDS && videoProof.audio_streams === 0,
-      "PyAV verification did not confirm a silent take within 180 seconds.");
+    must(videoProof.duration_s <= MAX_VIDEO_SECONDS && videoProof.audio_codec === "opus" &&
+      videoProof.frames_verified_identical > 1,
+      "PyAV verification did not confirm live audio, identical frames, and a take within 180 seconds.");
+    audioProof = {codec: videoProof.audio_codec, sampleRate: videoProof.audio_rate,
+      cueCount: speech.length, speechSeconds: narrationPlan.totalSpeechSeconds, previewFile: narrationPlan.previewFile};
 
     const ticketTrace = exportTrace(["--ticket", ticketId], 1);
     const acousticFailureTrace = exportTrace(["--vehicle", "P456AT178", "--session", "S-0003"], 2);
@@ -373,6 +470,8 @@ async function main() {
       stateDir: STATE_DIR,
       video: FINAL_VIDEO,
       videoProof,
+      audioProof,
+      narration: {plan: narrationPlan, speech, audioOffset},
       trace: tracePath,
       ticketTrace: FINAL_TICKET_TRACE,
       conflictTrace: FINAL_CONFLICT_TRACE,
