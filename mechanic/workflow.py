@@ -198,6 +198,15 @@ class Workflow:
         """Return the raw vehicle cards loaded from the supplied mock data."""
         return self._vehicles
 
+    def current_selection(self) -> dict | None:
+        with self._connection() as db:
+            state = dict(db.execute("SELECT key, value FROM workflow_state"))
+        vehicle = self._by_id.get(state["vehicle_id"])
+        if vehicle is None or not any(s["session_id"] == state["session_id"] for s in vehicle["sessions"]):
+            return None
+        return {"vehicle_id": state["vehicle_id"], "session_id": state["session_id"],
+                "generation": int(state["generation"])}
+
     def select(self, vehicle_id: str, session_id: str) -> int:
         card = self._by_id.get(vehicle_id)
         if card is None or not any(row.get("session_id") == session_id for row in card.get("sessions", ())):

@@ -94,7 +94,7 @@ def describe(diagnostic, evidence):
         hypothesis = "Возможен ранний впрыск топлива"
     risk = "Причина отклонения пока не подтверждена. Перед выпуском передайте результат специалисту ОТК."
     if hypothesis == "Возможен ранний впрыск топлива":
-        risk = "Руководство связывает резкий стук с ранним впрыском. До проверки причина жесткой работы остается открытой."
+        risk = "По стуку нельзя оценить последствия для рейса. Передайте результат проверки угла в ОТК для решения о выпуске."
     first = works[0] if works else "В руководстве не найдена подтвержденная операция для этого отклонения. Рекомендуется дефектовка."
     if weak:
         first = "Повторите замер, чтобы уточнить результат с низкой уверенностью."
@@ -132,7 +132,7 @@ def context_passages(question, diagnostic, evidence):
         if summary["hypothesis"] == "Возможен ранний впрыск топлива":
             cause = next((e for e in evidence if e["pdf_page"] == 53 and "ранн" in e["quote"].casefold()), None)
             if cause:
-                return [dict(cause, answer=summary["risk"] + " По одной записи нельзя определить последствия для рейса.")]
+                return [dict(cause, answer="Руководство связывает резкий стук с ранним впрыском. " + summary["risk"])]
     return []
 
 
@@ -175,7 +175,10 @@ def plan_turn(question, engine, evidence, context, runtime: Path):
         return tool, None, "model"
     if tool != "manual":
         return "manual", None, "unavailable"
-    return tool, select_answer(engine, evidence[:len(candidates)], decision.get("id")), "model"
+    index = decision.get("id")
+    if type(index) is int and index == 0:
+        return tool, None, "search"
+    return tool, select_answer(engine, evidence[:len(candidates)], index), "model"
 
 
 

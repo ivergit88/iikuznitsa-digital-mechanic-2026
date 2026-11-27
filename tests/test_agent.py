@@ -34,12 +34,22 @@ def test_model_cannot_send_or_choose_foreign_source(monkeypatch, tmp_path):
     assert dialogue.plan_turn("Угол?", "А", [snippet], {}, tmp_path)[1] is None
 
 
+def test_model_abstention_is_reported_as_an_empty_search(monkeypatch, tmp_path):
+    model_reply(monkeypatch, {"tool": "manual", "id": 0})
+    unrelated = {"engines": ["А"], "quote": "Давление масла"}
+    assert dialogue.plan_turn("Давление в шинах?", "А", [unrelated], {}, tmp_path) == (
+        "manual", None, "search",
+    )
+
+
 def test_risk_followup_uses_current_diagnosis_only():
     evidence = [{"pdf_page":53,"engines":["ЯМЗ-236М2"],"quote":"Ранний впрыск топлива."}]
     current = {"status":"anomaly", "anomaly_type":"F08", "anomaly_title":"Топливоподача",
                "signal_quality":"good","confidence":0.73,"description":"Стук."}
     found = dialogue.context_passages("Почему это опасно?", current, evidence)
     assert found[0]["pdf_page"] == 53 and "стук" in found[0]["answer"].lower()
+    risk = dialogue.describe(current, evidence)["risk"]
+    assert "рейс" in risk and "ОТК" in risk
     assert not dialogue.context_passages("Момент затяжки крышек?", current, evidence)
     assert not dialogue.context_passages("Почему это опасно?", None, [])
 

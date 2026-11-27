@@ -60,12 +60,16 @@ async function changePair() {
   try {await selectionQueue;} catch(e) { if(rev===revision) message(e.message,true); }
   controls();
 }
-function setVehicle() {
+function displayVehicle(sessionId) {
   selected = fleet.find(v=>v.vehicle_id===$("vehicle").value);
-  if (!selected) return Promise.resolve();
+  if (!selected) return;
   const ordered = [...selected.sessions].sort((a,b)=>b.checked_at.localeCompare(a.checked_at));
   $("session").replaceChildren(...ordered.map(s=>option(date(s.checked_at)+" · "+s.session_id,s.session_id)));
+  if (sessionId && ordered.some(s=>s.session_id===sessionId)) $("session").value=sessionId;
   $("context").textContent = [selected.name,selected.engine,selected.garage].filter(Boolean).join(" · ");
+}
+function setVehicle() {
+  displayVehicle();
   return changePair();
 }
 function filterVehicles() {
@@ -241,6 +245,16 @@ function showDiagnosis(response) {
   box.append(el("p",`${d.vehicle_id||selected.vehicle_id} · ${d.session_id} · ${selected.engine}`,"case-context"));
   if(s.hypothesis) box.append(el("h3",s.hypothesis,"headline"));
   if(s.observation) box.append(el("p",s.observation,"detail"));
+  headingAndText(box,s.classification_conflict?"Почему результат отклонён":"Риск",s.risk);
+  const metrics=el("div",undefined,"metrics");
+  if(d.confidence!=null) metrics.append(el("span","Уверенность: "+percent(d.confidence)));
+  metrics.append(el("span","Качество: "+(quality[d.signal_quality]||d.signal_quality)));
+  if(d.anomaly_score!=null) metrics.append(el("span","Отклонение: "+percent(d.anomaly_score)));
+  if(s.classification_conflict){
+    const raw=el("details");
+    raw.append(el("summary","Исходные оценки модели"),metrics);
+    box.append(raw);
+  }else box.append(metrics);
   const evidence=s.evidence||[];
   const conflicting=evidence.filter(item=>item.source_conflict);
   const note=conflicting.find(item=>item.conflict_note)?.conflict_note;
@@ -278,19 +292,10 @@ function showDiagnosis(response) {
     details.append(el("summary",`Другие страницы руководства (${remaining.length})`),refs(remaining));
     box.append(details);
   }
-  headingAndText(box,s.classification_conflict?"Почему результат отклонён":"Риск",s.risk);
   if(s.context_sources?.length) box.append(refs(s.context_sources));
-  const metrics=el("div",undefined,"metrics");
-  metrics.append(el("span","Качество: "+(quality[d.signal_quality]||d.signal_quality)));
-  if(d.anomaly_score!=null) metrics.append(el("span","Отклонение: "+percent(d.anomaly_score)));
-  if(d.confidence!=null) metrics.append(el("span","Уверенность: "+percent(d.confidence)));
-  if(s.classification_conflict){
-    const raw=el("details");
-    raw.append(el("summary","Исходные оценки модели"),metrics);
-    box.append(raw);
-  }else box.append(metrics);
   if(s.quality_note) box.append(el("p",s.quality_note,"detail"));
   if(s.can_draft) box.append(button("Подготовить заявку",makeDraft,"primary action-btn draftbtn"));
+  logDiagnosis(response);
   showHistory();
   focusResult(document.querySelector(".result"));
 }
@@ -396,7 +401,7 @@ $("askform").onsubmit=e=>{
     try {r=await api("ask",{generation,question,language});}
     catch(error) {if(!$("question").value && generation===sentGeneration) $("question").value=question; throw error;}
     return ()=>{
-      if(r.kind==="diagnosis"){showDiagnosis(r);logDiagnosis(r);}
+      if(r.kind==="diagnosis") showDiagnosis(r);
       else if(r.kind==="draft"){showDraft(r);chatTurn(words.mechanic,r.text||"Проверьте состав заявки и подтвердите отправку.");}
       else chatTurn(words.mechanic,r.text,r.evidence,r);
     };
@@ -473,11 +478,24 @@ function renderFleet(filter){
 $("fleetSearch").oninput=()=>{fleetQuery=$("fleetSearch").value;renderFleet(fleetBand);};
 $("worktab").onclick=()=>viewFleet(false);$("fleettab").onclick=()=>viewFleet(true);
 (async()=>{
-  try{fleet=await api("fleet");$("vehicle").replaceChildren(...fleet.map(v=>option(v.vehicle_id+" · "+v.name,v.vehicle_id)));
-    for(const id of ["findVehicle","findPhoto","historyShortcut"]) $(id).disabled=!fleet.length;
+  try{
+    fleet=await api("fleet");
+    const saved=await api("selection");
+    $("vehicle").replaceChildren(...fleet.map(v=>option(v.vehicle_id+" · "+v.name,v.vehicle_id)));
     filterVehicles();
-    const preferred=fleet.find(v=>v.vehicle_id==="M333YK47");if(preferred)$("vehicle").value=preferred.vehicle_id;
-    await setVehicle();
-    if(preferred?.sessions.some(s=>s.session_id==="S-0005")){$("session").value="S-0005";await changePair();}
+    if (!fleet.length) return;
+    if (saved) {
+      $("vehicle").value=saved.vehicle_id;
+      displayVehicle(saved.session_id);
+      generation=saved.generation;
+      showHistory();
+      controls();
+    } else {
+      const demo=fleet.find(v=>v.vehicle_id==="M333YK47");
+      if (demo) $("vehicle").value=demo.vehicle_id;
+      displayVehicle(demo ? "S-0005" : null);
+      await changePair();
+    }
+    for(const id of ["findVehicle","findPhoto","historyShortcut"]) $(id).disabled=false;
   }catch(e){message(e.message,true);}
 })();

@@ -3,6 +3,54 @@ const assert = require("node:assert/strict");
 const {test} = require("node:test");
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 
+async function mobileWorkbench(check) {
+  const browser = await chromium.launch({executablePath: process.env.BROWSER_EXECUTABLE});
+  try {
+    const page = await browser.newPage({viewport: {width: 360, height: 800}, reducedMotion: "reduce"});
+    await page.goto(process.env.LIVE_MECHANIC_URL || "http://127.0.0.1:8750");
+    await page.waitForFunction(() => !document.querySelector("#diagnose").disabled);
+    await check(page);
+  } finally {
+    await browser.close();
+  }
+}
+
+test("reload restores the selected vehicle and sample", () => mobileWorkbench(async page => {
+  await page.locator("#vehicle").selectOption("C991PH47");
+  await page.locator("#session").selectOption("S-0148");
+  await page.waitForFunction(() => !document.querySelector("#diagnose").disabled);
+  await page.reload();
+  await page.waitForFunction(() => !document.querySelector("#diagnose").disabled);
+  assert.equal(await page.locator("#vehicle").inputValue(), "C991PH47");
+  assert.equal(await page.locator("#session").inputValue(), "S-0148");
+  await page.locator("#diagnose").click();
+  await page.locator("#verdict .status").waitFor();
+  assert.match(await page.locator("#verdict").innerText(), /C991PH47 · S-0148/);
+}));
+
+test("risk, confidence and first action fit the mobile result viewport", () => mobileWorkbench(async page => {
+  await page.locator("#diagnose").click();
+  await page.locator("#verdict .headline").waitFor();
+  const bounds = await page.locator("#verdict").evaluate(verdict => {
+    const risk = [...verdict.querySelectorAll("h3")].find(h => h.textContent === "Риск");
+    return [risk.nextElementSibling, verdict.querySelector(".metrics"), verdict.querySelector(".quickfact .action")]
+      .map(node => ({top: node.getBoundingClientRect().top, bottom: node.getBoundingClientRect().bottom}));
+  });
+  assert.ok(bounds.every(b => b.top >= 0 && b.bottom <= 800), JSON.stringify(bounds));
+}));
+
+test("each diagnostic action adds one verdict to the chat", () => mobileWorkbench(async page => {
+  await page.locator("#diagnose").click();
+  await page.locator("#verdict .headline").waitFor();
+  const turns = page.getByRole("log").locator(".turn");
+  assert.equal(await turns.count(), 1);
+  assert.match(await turns.first().innerText(), /M333YK47 · S-0005[\s\S]*ранний впрыск/);
+  await page.locator("#question").fill("Покажи диагностику");
+  await page.locator("#ask").click();
+  await page.waitForFunction(() => !document.querySelector("#ask").disabled);
+  assert.equal(await turns.count(), 3, "one question and exactly one second verdict");
+}));
+
 for (const width of [360, 1440]) {
   test(`search, diagnosis, confirmation and fleet navigation at ${width}px`, async () => {
     const browser = await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE});

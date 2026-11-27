@@ -93,9 +93,10 @@ class Room:
                              os.getenv("MOCK_ML_URL", "http://127.0.0.1:8001"),
                              os.getenv("MOCK_TOIR_URL", "http://127.0.0.1:8002"))
         self.fleet = {v["vehicle_id"]: v for v in self.flow.vehicles()}
-        self.generation = None
-        self.vehicle = None
-        self.session_id = None
+        saved = self.flow.current_selection()
+        self.generation = saved["generation"] if saved else None
+        self.vehicle = self.fleet[saved["vehicle_id"]] if saved else None
+        self.session_id = saved["session_id"] if saved else None
         self.last_manual = None
         self.diagnostic = None
         self.evidence = []
@@ -242,6 +243,16 @@ def fleet(request: Request, response: Response):
             "sessions": sessions,
         })
     return vehicles
+
+
+@app.get("/api/selection")
+def current_selection(request: Request, response: Response):
+    current = room(request, response)
+    with current.lock:
+        if current.vehicle is None:
+            return None
+        return {"vehicle_id": current.vehicle["vehicle_id"], "session_id": current.session_id,
+                "generation": current.generation}
 
 
 @app.get("/api/receipts")
@@ -403,6 +414,28 @@ def history_answer(current, locale="ru"):
 TRAVEL_ANSWER = {"text":"Данных для разрешения перегона своим ходом недостаточно. Согласуйте решение со специалистом ОТК.", "evidence":[], "mode":"guard"}
 
 
+_TYRE_TERMS = re.compile(r"(?<!\w)(?:шин\w*|покрыш\w*|tyres?|tires?|shina\w*|टायर\w*)(?!\w)", re.I)
+_MODEL_FALLBACK_TEXT = {
+    "ru": "Не удалось подтвердить ответ для выбранного двигателя. Уточните узел и условия вопроса (для числового значения - режим измерения) и повторите запрос.",
+    "uz": "Tanlangan dvigatel uchun javobni tasdiqlab bo'lmadi. Uzel va savol shartlarini (sonli qiymat so'ralganda - o'lchov rejimini) aniqlashtirib, savolni qayta yuboring.",
+    "hi": "चुने गए इंजन के लिए उत्तर की पुष्टि नहीं हो सकी। पुर्जे और प्रश्न की परिस्थितियाँ स्पष्ट करें (संख्यात्मक मान के लिए मापन की स्थिति भी), फिर सवाल भेजें।",
+}
+_TYRE_FALLBACK_TEXT = {
+    "ru": "Уточните полную маркировку шины и что именно нужно найти. Сверьте значение по табличке автомобиля или руководству выбранной машины.",
+    "uz": "Shinaning to'liq belgisi va aynan qaysi ma'lumot kerakligini yozing. Qiymatni tanlangan avtomobil yorlig'i yoki qo'llanmasidan tekshiring.",
+    "hi": "टायर की पूरी मार्किंग और कौन-सी जानकारी चाहिए, यह बताएँ। चुने गए वाहन के लेबल या पुस्तिका से मान जाँचें।",
+}
+
+
+def _model_fallback(question, mode, language="ru"):
+    text_by_language = _TYRE_FALLBACK_TEXT if _TYRE_TERMS.search(question) else _MODEL_FALLBACK_TEXT
+    return {
+        "text": text_by_language.get(language, text_by_language["ru"]),
+        "evidence": [],
+        "mode": mode,
+    }
+
+
 def scan_pages(engine, question):
     hits = library().search_ocr_pages(engine, question, limit=2)
     if hits:
@@ -430,6 +463,8 @@ def _answer_in_room(body, current):
         with current.lock:
             current.check(body.generation)
             result = dict(history_answer(current, body.language), original_text=reply["text"])
+    elif body.language != "ru" and reply.get("mode") in {"unavailable", "busy", "search"} and not reply["evidence"]:
+        result = dict(_model_fallback(translated, reply["mode"], body.language), original_text=reply["text"])
     else:
         result = localized_reply(reply, body.language, RUNTIME)
     with current.lock:
@@ -536,15 +571,9 @@ def answer_question(body, current):
             current.last_manual = {"question":body.question}
             return {"text":answer.get("answer") or ("Фрагмент руководства: " + answer["quote"]),
                     "evidence":[answer], "mode":mode}
-    message = "В руководстве этого двигателя подтвержденный ответ не найден. Уточните узел и условия. Если отклонение сохраняется, рекомендуется дефектовка."
-    if mode in {"unavailable","busy"}:
-        message = "Модель занята или недоступна. Попробуйте повторить вопрос."
-        if found:
-            return {"text":message + " Найденные страницы можно проверить вручную.", "evidence":found[:2], "mode":mode}
-    navigation = scan_pages(engine, body.question)
-    if navigation:
-        return navigation
-    return {"text":message, "evidence":[], "mode":"search" if not found else mode}
+        if mode == "model":
+            mode = "unavailable" if found else "search"
+        return _model_fallback(body.question, mode)
 
 
 @app.get("/manual/page")

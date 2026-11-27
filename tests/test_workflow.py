@@ -101,6 +101,21 @@ def flow_env(tmp_path):
         thread.join(timeout=2)
 
 
+def test_selection_survives_restart_and_rejects_a_removed_session(flow_env):
+    path, db_path, url = flow_env
+    flow = Workflow(path, db_path, url, url)
+    assert flow.current_selection() is None
+    generation = flow.select("P456AT178", "S-0003")
+    reopened = Workflow(path, db_path, url, url)
+    assert reopened.current_selection() == {
+        "vehicle_id": "P456AT178", "session_id": "S-0003", "generation": generation,
+    }
+    vehicles = json.loads(path.read_text(encoding="utf-8"))
+    vehicles["vehicles"][1]["sessions"] = [{"session_id": "NEW"}]
+    path.write_text(json.dumps(vehicles), encoding="utf-8")
+    assert Workflow(path, db_path, url, url).current_selection() is None
+
+
 def evidence(engine="ЯМЗ-236М2", operation="Проверить угол опережения впрыска"):
     return [{
         "manual": "236.01.01 РК",
