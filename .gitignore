@@ -1,9 +1,24 @@
-.env
+# Local secrets and deployment settings
+.env*
+!.env.example
 .venv/
 __pycache__/
 .pytest_cache/
 *.py[cod]
+# Issued source materials and their extracted raw service data
+*.pdf
+*.zip
 materials/
+verified-mocks/
+neurodvs_hackathon_mock_2026-11-16/
+vehicles.json
+fault_types.json
+Описание_кейса_ИИкузница_НейроДВС_v2_2026-11-15.docx
+ТЗ_хакатон_ИИкузница_НейроДВС_v6_2026-11-16.docx
+Цифровой механик_Описание БПроцессов для команд (v6).docx
+# Local smoke-test output and session credentials
+tmp/
+session.key
 var/
 *.sqlite*
 *.log

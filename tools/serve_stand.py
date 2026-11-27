@@ -17,6 +17,10 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools.prepare_materials import prepare as prepare_materials
+
 LOG = logging.getLogger("stand")
 PUBLIC = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com(?=\s|[|\"/]|$)")
 
@@ -52,6 +56,7 @@ def serve(config):
                         format="%(asctime)s %(levelname)s %(message)s")
     cutoff = datetime.fromisoformat(config["until"]).timestamp()
     materials = Path(config["materials_dir"]).resolve()
+    prepare_materials(materials)
     mock = materials / "verified-mocks" / "neurodvs_hackathon_mock_2026-11-16"
     api_port, ml_port, toir_port, model_port = (str(config[key]) for key in
                                                ("web_port", "ml_port", "toir_port", "model_port"))
