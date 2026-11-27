@@ -1,4 +1,7 @@
-// Record a single live browser take with live local narration.
+// Record one real, continuous browser take of the mechanic workflow.
+// No screenshots are produced and manual page image requests are blocked.
+"use strict";
+
 const fs = require("node:fs");
 const path = require("node:path");
 const {spawnSync} = require("node:child_process");
@@ -6,278 +9,410 @@ const {performance} = require("node:perf_hooks");
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 
 const ROOT = path.resolve(__dirname, "..");
-const OUTPUT = path.resolve(process.env.DEMO_OUTPUT_DIR || process.argv[2] || path.join(ROOT,"var","demo"));
-const STATE_DIR = path.resolve(process.env.DEMO_STATE_DIR || path.join(ROOT,"var"));
-const APP_URL = process.env.DEMO_URL || "http://127.0.0.1:8750";
+const APP_URL = (process.env.DEMO_URL || "http://127.0.0.1:8750").replace(/\/$/, "");
+const STATE_DIR = path.resolve(process.env.DEMO_STATE_DIR || path.join(ROOT, "var"));
+const OUTPUT = path.resolve(process.env.DEMO_OUTPUT_DIR || process.argv[2] ||
+  path.join(ROOT, "var", `demo-candidate-${Date.now()}`));
+const FINAL_VIDEO = path.resolve(process.env.DEMO_VIDEO_OUTPUT || path.join(ROOT, "docs", "digital-mechanic.webm"));
+const FINAL_TICKET_TRACE = path.resolve(process.env.DEMO_TICKET_TRACE_OUTPUT ||
+  path.join(ROOT, "evaluation", "trace-ticket.jsonl"));
+const FINAL_CONFLICT_TRACE = path.resolve(process.env.DEMO_CONFLICT_TRACE_OUTPUT ||
+  path.join(ROOT, "evaluation", "trace-conflict.jsonl"));
+const PYTHON = process.env.MUX_PYTHON || process.env.PYTHON_EXE || "python";
 const MODEL_NAME = process.env.MODEL_NAME || "qwen2.5:7b";
-const MAX_TAKE_MS = 150000;
-const PIPER_EXE = process.env.PIPER_EXE || "piper";
-const PIPER_MODEL = process.env.PIPER_MODEL;
-const PIPER_CONFIG = process.env.PIPER_CONFIG;
-const MUX_PYTHON = process.env.MUX_PYTHON || "python";
-const timings = [];
-const speech = [];
-const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
+const MODEL_TAGS_URL = process.env.MODEL_TAGS_URL || "http://127.0.0.1:11434/api/tags";
+const MAX_VIDEO_SECONDS = 180;
+const VIEWPORT = {width: 1440, height: 960};
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function mark(label,start) {
-  return +((performance.now()-start)/1000).toFixed(2);
+function must(condition, message) {
+  if (!condition) throw new Error(message);
 }
 
-function wavData(file) {
-  const wav=fs.readFileSync(file);
-  if(wav.toString("ascii",0,4)!=="RIFF"||wav.toString("ascii",8,12)!=="WAVE")
-    throw new Error(`Invalid narration WAV: ${file}`);
-  let offset=12,format,sampleRate,channels,bits,data;
-  while(offset+8<=wav.length) {
-    const name=wav.toString("ascii",offset,offset+4),size=wav.readUInt32LE(offset+4),body=offset+8;
-    if(name==="fmt ") {format=wav.readUInt16LE(body);channels=wav.readUInt16LE(body+2);sampleRate=wav.readUInt32LE(body+4);bits=wav.readUInt16LE(body+14);}
-    if(name==="data") {data=wav.subarray(body,body+size);break;}
-    offset=body+size+(size%2);
+function pathname(url) {
+  try { return new URL(url).pathname; }
+  catch { return ""; }
+}
+
+async function responseAfter(page, endpoint, action, timeout = 90000) {
+  const pending = page.waitForResponse(response =>
+    pathname(response.url()) === endpoint && response.request().method() === "POST", {timeout});
+  await action();
+  const response = await pending;
+  let body;
+  try { body = await response.json(); }
+  catch { throw new Error(`${endpoint} did not return JSON (HTTP ${response.status()}).`); }
+  if (!response.ok()) throw new Error(`${endpoint} failed with HTTP ${response.status()}: ${body.detail || "unknown error"}`);
+  return {response, body};
+}
+
+async function selectCase(page, vehicleId, sessionId) {
+  const vehicle = page.locator("#vehicle");
+  if (await vehicle.inputValue() !== vehicleId) {
+    await responseAfter(page, "/api/select", () => vehicle.selectOption(vehicleId));
   }
-  if(format!==1||channels!==1||bits!==16||!sampleRate||!data)
-    throw new Error(`Expected mono 16-bit PCM WAV, got format=${format}, channels=${channels}, bits=${bits}`);
-  return {sampleRate,samples:new Int16Array(data.buffer,data.byteOffset,data.byteLength/2)};
-}
-
-const narrator = [
-  ["workbench","Выбрана машина. Проверю результат акустической записи."],
-  ["diagnosis","Проверка показывает возможный ранний впрыск топлива."],
-  ["page53","Открываю руководство по двигателю. Страница пятьдесят три."],
-  ["draft","Проверю состав работ."],
-  ["priorityLow","Выбираю низкий приоритет. Осмотр при следующей проверке."],
-  ["priorityHigh","Меняю приоритет на высокий. Осмотр до выпуска в рейс."],
-  ["receipt","Заявка отправлена. Служба выдала номер."],
-  ["question","Как проверить угол опережения впрыска топлива? Задаю вопрос по руководству."],
-  ["answer","Помощник нашёл ответ в руководстве."],
-  ["page257","Открываю страницу двести пятьдесят семь."],
-  ["retake","Запись непригодна. Повторите акустическую проверку."],
-  ["mismatch","Для этой машины класс ошибки не подходит."],
-  ["mismatch-guard","Заявку не отправляем. Сначала нужно проверить двигатель. Допуск определяет специалист технического контроля."],
-];
-
-function synthesizeNarration() {
-  if(!PIPER_MODEL) throw new Error("Set PIPER_MODEL to the local Russian Piper voice model.");
-  const config=PIPER_CONFIG||`${PIPER_MODEL}.json`;
-  const clips=[];
-  for(const [key,text] of narrator) {
-    const input=path.join(OUTPUT,`voice-${key}.txt`),file=path.join(OUTPUT,`voice-${key}.wav`);
-    fs.writeFileSync(input,`${text}\n`,"utf8");
-    const result=spawnSync(PIPER_EXE,["--model",PIPER_MODEL,"--config",config,"--input_file",input,
-      "--output_file",file,"--length-scale","1.05","--sentence-silence","0.24"],{encoding:"utf8",timeout:30000});
-    if(result.error||result.status!==0) throw new Error(`Piper failed for ${key}: ${result.error?.message||result.stderr}`);
-    const data=wavData(file);
-    clips.push({key,text,file,sampleRate:data.sampleRate,sampleCount:data.samples.length,duration:+(data.samples.length/data.sampleRate).toFixed(2)});
+  const sessionOption = page.locator(`#session option[value="${sessionId}"]`);
+  await sessionOption.waitFor({state: "attached", timeout: 10000});
+  const session = page.locator("#session");
+  if (await session.inputValue() !== sessionId) {
+    await responseAfter(page, "/api/select", () => session.selectOption(sessionId));
   }
-  if(new Set(clips.map(c=>c.sampleRate)).size!==1) throw new Error("Piper narration sample rates do not match.");
-  fs.writeFileSync(path.join(OUTPUT,"narration-plan.json"),JSON.stringify(clips,null,2)+"\n");
-  return clips;
+  await page.locator("#diagnose:not([disabled])").waitFor({state: "visible", timeout: 15000});
 }
 
-async function clickSmooth(page,locator) {
-  await locator.waitFor({state:"visible",timeout:8000});
-  await locator.evaluate(el=>{
-    const rect=el.getBoundingClientRect();
-    if(rect.top<24||rect.bottom>innerHeight-24) el.scrollIntoView({behavior:"smooth",block:"center"});
+async function diagnose(page) {
+  return responseAfter(page, "/api/diagnose", () =>
+    page.getByRole("button", {name: "Получить диагностику", exact: true}).click());
+}
+
+function readUsageSince(file, offset) {
+  if (!fs.existsSync(file)) return [];
+  const text = fs.readFileSync(file).subarray(offset).toString("utf8").trim();
+  return text ? text.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) : [];
+}
+
+function exportTrace(args, runNumber) {
+  const script = path.join(ROOT, "tools", "export_trace.py");
+  const result = spawnSync(PYTHON, [script, "--state-dir", STATE_DIR, ...args],
+    {encoding: "utf8", timeout: 20000});
+  if (result.error || result.status !== 0) {
+    throw new Error(`Trace export failed: ${result.error?.message || result.stderr || result.stdout}`);
+  }
+  const text = result.stdout.trim();
+  must(text.length > 0, `Trace export returned no events for ${args.join(" ")}.`);
+  return text.split(/\r?\n/).map(line => {
+    const event = JSON.parse(line);
+    event.run = runNumber;
+    return JSON.stringify(event);
   });
-  await pause(320);
-  const box=await locator.boundingBox();
-  if(box) await page.mouse.move(box.x+box.width/2,box.y+box.height/2,{steps:12});
-  await pause(100);
-  await locator.click({timeout:8000});
 }
 
-const muxScript = String.raw`
-import av, hashlib, json, sys
-from pathlib import Path
-source=Path(sys.argv[1]); voice=Path(sys.argv[2]); destination=Path(sys.argv[3])
-video=av.open(str(source)); audio=av.open(str(voice)); output=av.open(str(destination),"w",format="webm")
-vin=next(s for s in video.streams if s.type=="video"); ain=next(s for s in audio.streams if s.type=="audio")
-vout=output.add_stream_from_template(vin); aout=output.add_stream_from_template(ain)
-packets=[]
-for stream,target in ((vin,vout),(ain,aout)):
-    for packet in video.demux(stream) if stream.type=="video" else audio.demux(stream):
-        if packet.dts is None: continue
-        timestamp=float(packet.dts*packet.time_base)
-        packet.stream=target
-        packets.append((timestamp,packet))
-for _,packet in sorted(packets,key=lambda item:item[0]): output.mux(packet)
-output.close(); video.close(); audio.close()
-check=av.open(str(destination)); v=next(s for s in check.streams if s.type=="video"); a=next(s for s in check.streams if s.type=="audio")
-duration=float(check.duration/av.time_base); frame_count=0; mismatch=None
-with av.open(str(source)) as original, av.open(str(destination)) as result:
-    old=iter(original.decode(video=0)); new=iter(result.decode(video=0))
-    while True:
-        try: left=next(old)
-        except StopIteration:
-            try: next(new); mismatch="mux has extra video frames"
-            except StopIteration: pass
-            break
-        try: right=next(new)
-        except StopIteration: mismatch="mux is missing video frames"; break
-        if hashlib.sha256(left.to_ndarray(format="rgb24").tobytes()).digest()!=hashlib.sha256(right.to_ndarray(format="rgb24").tobytes()).digest():
-            mismatch=f"video frame {frame_count} changed"; break
-        frame_count+=1
-if mismatch: raise SystemExit(mismatch)
-if len(check.streams.video)!=1 or len(check.streams.audio)!=1: raise SystemExit("expected one video and one audio stream")
-if v.codec_context.name not in {"vp8","vp9"}: raise SystemExit(f"unexpected browser video codec: {v.codec_context.name}")
-if a.codec_context.name!="opus": raise SystemExit(f"audio is not live Opus: {a.codec_context.name}")
-print(json.dumps({"duration_s":duration,"video_codec":v.codec_context.name,"audio_codec":a.codec_context.name,
- "audio_rate":a.rate,"frames_verified_identical":frame_count,"file_bytes":destination.stat().st_size},ensure_ascii=False))
-check.close()
+function requireTraceEvents(lines, required, label) {
+  const events = lines.map(line => JSON.parse(line));
+  for (const eventName of required) {
+    must(events.some(event => event.event === eventName), `${label} is missing ${eventName}.`);
+  }
+  return events;
+}
+
+const videoCheck = String.raw`
+import json, sys
+import av
+
+path = sys.argv[1]
+with av.open(path) as container:
+    videos = [stream for stream in container.streams if stream.type == "video"]
+    audios = [stream for stream in container.streams if stream.type == "audio"]
+    if len(videos) != 1:
+        raise SystemExit(f"expected one video stream, found {len(videos)}")
+    if audios:
+        raise SystemExit(f"expected a silent browser take, found {len(audios)} audio streams")
+    stream = videos[0]
+    duration = float(container.duration / av.time_base) if container.duration is not None else None
+    if duration is None and stream.duration is not None:
+        duration = float(stream.duration * stream.time_base)
+    if duration is None or duration <= 0 or duration > 180:
+        raise SystemExit(f"video duration is invalid or exceeds 180 seconds: {duration}")
+    frames = sum(1 for _ in container.decode(stream))
+    if frames < 2:
+        raise SystemExit(f"video has too few decoded frames: {frames}")
+    codec = stream.codec_context.name
+    if codec not in {"vp8", "vp9", "av1"}:
+        raise SystemExit(f"unexpected browser video codec: {codec}")
+    print(json.dumps({"duration_s": round(duration, 3), "video_codec": codec,
+                      "audio_streams": len(audios), "decoded_frames": frames}, ensure_ascii=False))
 `;
 
+async function verifyLocalModel() {
+  const response = await fetch(MODEL_TAGS_URL, {signal: AbortSignal.timeout(4000)});
+  must(response.ok, `Local model tags endpoint failed: HTTP ${response.status}`);
+  const data = await response.json();
+  const names = (data.models || []).map(item => String(item.name || item.model || ""));
+  must(names.some(name => name === MODEL_NAME || name.startsWith(`${MODEL_NAME}:`) || name.startsWith(`${MODEL_NAME}-`)),
+    `Local Qwen model ${MODEL_NAME} is not listed at ${MODEL_TAGS_URL}.`);
+  return names;
+}
+
 async function main() {
-  fs.mkdirSync(OUTPUT,{recursive:true});
-  const clips=synthesizeNarration();
-  const health=await fetch(APP_URL+"/health",{signal:AbortSignal.timeout(3000)});
-  if(!health.ok) throw new Error(`Product server is not healthy at ${APP_URL}`);
-  const usagePath=path.join(STATE_DIR,"usage.jsonl"),usageStartOffset=fs.existsSync(usagePath)?fs.statSync(usagePath).size:0;
-  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE,
-    args:["--autoplay-policy=no-user-gesture-required"]});
-  const context=await browser.newContext({viewport:{width:1440,height:1000},locale:"ru-RU",reducedMotion:"reduce",
-    recordVideo:{dir:OUTPUT,size:{width:1440,height:1000}}});
-  const page=await context.newPage();page.setDefaultTimeout(9000);
-  const start=performance.now(),eventTimes={};
-  const frame=name=>page.screenshot({path:path.join(OUTPUT,`frame-${name}.png`)});
-  const event=async(key,label)=>{eventTimes[key]=await page.evaluate(()=>+( (performance.now()-window.__recordingEpoch)/1000).toFixed(3));timings.push({label,seconds:eventTimes[key]});};
-  const say=async key=>{
-    const result=await page.evaluate(key=>new Promise((resolve,reject)=>{
-      const state=window.__voiceCapture,buffer=state.buffers[key];
-      if(!buffer) return reject(new Error(`No prepared narration cue for ${key}`));
-      const source=state.context.createBufferSource();source.buffer=buffer;source.connect(state.destination);
-      const start=+( (performance.now()-window.__recordingEpoch)/1000).toFixed(3);
-      source.onended=()=>resolve({start,end:+((performance.now()-window.__recordingEpoch)/1000).toFixed(3)});
-      source.start();
-    }),key);
-    speech.push({key,text:narrator.find(item=>item[0]===key)[1],...result});
-  };
-  const wait=async ms=>pause(ms);
+  fs.mkdirSync(OUTPUT, {recursive: true});
+  const health = await fetch(`${APP_URL}/health`, {signal: AbortSignal.timeout(4000)});
+  must(health.ok, `Product server is not healthy at ${APP_URL}.`);
+  const healthBody = await health.json();
+  const modelTags = await verifyLocalModel();
+  const usagePath = path.join(STATE_DIR, "usage.jsonl");
+  const usageStartOffset = fs.existsSync(usagePath) ? fs.statSync(usagePath).size : 0;
+  const started = performance.now();
+  const marks = {};
+  const mark = name => { marks[name] = +((performance.now() - started) / 1000).toFixed(3); };
+  const observed = {askUrl: null, askMethod: null, askQuestion: null, manualPageRequests: 0};
+  const pageErrors = [];
+  const browser = await chromium.launch({headless: true});
+  let context;
+  let videoPath;
+  let ticketId;
+  let diagnosisS1;
+  let answer;
+  let travelAnswer;
+  let draft;
+  let draftUpdate;
+  let diagnosisS3;
+  let diagnosisFuelMismatch;
+  let modelCall;
+  let videoProof;
   try {
-    await page.goto(APP_URL,{waitUntil:"domcontentloaded"});
-    await page.locator("#vehicle").waitFor({state:"attached"});
-    await page.locator("#diagnose").waitFor({state:"attached"});
-    const readyUntil=Date.now()+12000;
-    while(await page.locator("#diagnose").isDisabled()&&Date.now()<readyUntil) await pause(150);
-    if(await page.locator("#diagnose").isDisabled()) throw new Error("Final workspace did not finish loading.");
+    context = await browser.newContext({
+      viewport: VIEWPORT,
+      locale: "ru-RU",
+      reducedMotion: "reduce",
+      recordVideo: {dir: OUTPUT, size: VIEWPORT},
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(12000);
+    page.on("pageerror", error => pageErrors.push(error.message));
+    page.on("request", request => {
+      if (pathname(request.url()) === "/api/ask") {
+        observed.askUrl = request.url();
+        observed.askMethod = request.method();
+        try { observed.askQuestion = request.postDataJSON()?.question || null; }
+        catch { observed.askQuestion = null; }
+      }
+      if (pathname(request.url()) === "/manual/page") observed.manualPageRequests += 1;
+    });
+    await page.route("**/manual/page**", route => route.abort("blockedbyclient"));
 
-    const cuePayload=clips.map(c=>[c.key,fs.readFileSync(c.file).toString("base64")]);
-    await page.evaluate(async cues=>{
-      const context=new AudioContext({latencyHint:"interactive"}),destination=context.createMediaStreamDestination();
-      await context.resume();
-      const recorder=new MediaRecorder(destination.stream,{mimeType:"audio/webm;codecs=opus",audioBitsPerSecond:128000});
-      const chunks=[];recorder.ondataavailable=e=>{if(e.data.size) chunks.push(e.data);};
-      const buffers={};
-      for(const [key,encoded] of cues){const raw=Uint8Array.from(atob(encoded),char=>char.charCodeAt(0));buffers[key]=await context.decodeAudioData(raw.buffer);}
-      recorder.start(1000);
-      window.__voiceCapture={context,destination,recorder,chunks,buffers};
-      window.__recordingEpoch=performance.now();
-    },cuePayload);
-    await page.locator("#vehicle").selectOption("M333YK47");
-    await page.locator("#session").selectOption("S-0005");
-    await pause(500);await frame("01-workbench");await event("workbench","Рабочее место готово");await say("workbench");await wait(1000);
+    await page.goto(APP_URL, {waitUntil: "domcontentloaded"});
+    await page.locator("#vehicle option[value='M333YK47']").waitFor({state: "attached", timeout: 20000});
+    await selectCase(page, "M333YK47", "S-0005");
+    mark("workbenchReady");
+    await pause(450);
 
-    const diagnosisResponse=page.waitForResponse(r=>r.url().endsWith("/api/diagnose")&&r.request().method()==="POST");
-    await clickSmooth(page,page.getByRole("button",{name:"Получить диагностику",exact:true}));
-    const diagnosis=await (await diagnosisResponse).json();
-    if(diagnosis.diagnostic?.session_id!=="S-0005"||!String(diagnosis.summary?.hypothesis||"").includes("ранний впрыск")) throw new Error("S1 diagnosis did not match M333YK47/S-0005.");
-    await page.getByRole("heading",{name:"Возможен ранний впрыск топлива"}).waitFor();
-    await frame("02-c1");await event("diagnosis","Диагностика С1");await say("diagnosis");await wait(1700);
+    const s1 = await diagnose(page);
+    diagnosisS1 = s1.body;
+    must(diagnosisS1.diagnostic?.session_id === "S-0005", "S1 did not return M333YK47/S-0005.");
+    must(diagnosisS1.summary?.hypothesis === "Возможен ранний впрыск топлива",
+      "S1 did not show the expected early-injection verdict.");
+    must(diagnosisS1.diagnostic?.anomaly_type === "F08",
+      "M333YK47/S-0005 did not return the expected F08 classification.");
+    await page.getByRole("heading", {name: "Возможен ранний впрыск топлива"}).waitFor();
+    await page.locator("#inspectionForm").waitFor({state: "visible"});
+    mark("s1Verdict");
+    await pause(700);
 
-    await clickSmooth(page,page.locator("#verdict").getByRole("button",{name:/Основание:.*стр\. 53/}));
-    await page.locator("#sourceImg").evaluate(img=>img.decode());
-    await frame("03-page-53");await event("page53","Физическая страница 53");await say("page53");await wait(1900);
-    await clickSmooth(page,page.getByRole("button",{name:"Закрыть",exact:true}));await pause(220);
+    const mismatchMarks = page.locator("#inspectionForm").getByLabel("Метки не совпали", {exact: true});
+    await mismatchMarks.check();
+    must(await mismatchMarks.isChecked(), "The inspection form did not select 'Метки не совпали'.");
+    const inspectionResult = await responseAfter(page, "/api/inspection", () =>
+      page.locator("#inspectionForm").getByRole("button", {name: "Сохранить результат осмотра", exact: true}).click());
+    must(inspectionResult.body.inspection?.finding === "abnormal", "The saved inspection did not retain abnormal marks.");
+    must(inspectionResult.body.draft_available === true, "Saving mismatched marks did not unlock the work draft.");
+    await page.getByText("Сохранено: метки не совпали.", {exact: true}).waitFor();
+    mark("inspectionSaved");
+    await pause(650);
 
-    await clickSmooth(page,page.getByRole("button",{name:"Подготовить заявку",exact:true}));
-    await page.locator("#draftUrgency").waitFor({state:"visible"});
-    await page.getByRole("heading",{name:"Заявка на дефектовку"}).waitFor();
-    await frame("04-draft");await event("draft","Черновик заявки");await say("draft");
-    const urgency=page.locator("#draftUrgency");
-    if(await urgency.inputValue()!=="low") {
-      await urgency.selectOption("low");
-      await page.getByText("На следующей проверке.",{exact:true}).waitFor({timeout:12000});
+    const question = "Как проверить угол опережения впрыска топлива?";
+    const questionBox = page.getByLabel("Вопрос по руководству", {exact: true});
+    await questionBox.fill(question);
+    const asked = await responseAfter(page, "/api/ask", () =>
+      page.getByRole("button", {name: "Задать вопрос", exact: true}).click(), 80000);
+    answer = asked.body;
+    must(new URL(observed.askUrl).origin === new URL(APP_URL).origin &&
+      pathname(observed.askUrl) === "/api/ask" && observed.askMethod === "POST",
+      "The angle question did not use the real product /api/ask URL.");
+    must(observed.askQuestion === question, "The recorded /api/ask request did not carry the angle question.");
+    must(answer.mode === "model", `The local Qwen answer did not complete in model mode (mode=${answer.mode}).`);
+    must(Array.isArray(answer.evidence) && answer.evidence.some(item => item.pdf_page === 257),
+      "The model answer did not return the verified page 257 citation.");
+    must(marks.receipt === undefined, "The angle question was submitted after the receipt.");
+    await page.locator("#conversation").getByText(answer.text, {exact: true}).waitFor();
+    await page.locator("#conversation .refs button").last().waitFor({state: "visible"});
+    mark("modelAnswer");
+    await pause(900);
+
+    const initialDraft = await responseAfter(page, "/api/draft", () =>
+      page.locator("#verdict").getByRole("button", {name: "Подготовить заявку", exact: true}).click());
+    draft = initialDraft.body;
+    must(draft.payload?.operations?.length > 0 && draft.payload?.references?.length > 0,
+      "The saved inspection did not produce a sourced operations draft.");
+    must(draft.payload.operations.length === 1 &&
+      draft.payload.operations[0].startsWith("Отрегулировать угол опережения впрыска топлива по п. 5.12.1"),
+      "The timing inspection draft did not limit work to the source-verified adjustment.");
+    must(String(draft.payload.conclusion || "").toLocaleLowerCase("ru-RU").includes("метки не совпали"),
+      "The timing inspection draft did not record the mechanic's observed mismatch.");
+    const draftHeading = page.getByRole("heading", {name: "Заявка на дефектовку", exact: true});
+    await draftHeading.waitFor({state: "visible"});
+    await page.locator("#draft .refs button").first().waitFor({state: "visible"});
+    must(await page.locator("#draft .refs button").count() > 0, "The displayed repair draft has no source citations.");
+    const urgency = page.locator("#draftUrgency");
+    must(await urgency.isVisible(), "The draft did not show the urgency control.");
+    must(await page.locator("#draft").getByRole("button", {name: "Подтвердить и отправить", exact: true}).isVisible(),
+      "The draft did not show an explicit confirmation action.");
+    must((await page.locator("#draft").innerText()).includes("Подготовить заявку") === false,
+      "The draft view did not replace the preparation action.");
+    mark("draftPrepared");
+    await pause(900);
+
+    const revised = await responseAfter(page, "/api/draft", () => urgency.selectOption("high"));
+    draftUpdate = revised.body;
+    must(draftUpdate.payload?.urgency === "high", "The updated urgency was not saved as high.");
+    must(draftUpdate.recommended_urgency === "medium", "The draft's original recommendation was not retained.");
+    await page.getByText("До выпуска в рейс.", {exact: true}).waitFor();
+    mark("urgencySet");
+    await pause(800);
+
+    const receipt = await responseAfter(page, "/api/confirm", () =>
+      page.locator("#draft").getByRole("button", {name: "Подтвердить и отправить", exact: true}).click());
+    ticketId = receipt.body.ticket_id;
+    must(/^TKT-\d+$/.test(String(ticketId || "")), `TOiR returned an invalid receipt: ${ticketId}`);
+    await page.getByText(`Заявка принята · ${ticketId}`, {exact: true}).waitFor();
+    mark("receipt");
+    must(marks.modelAnswer < marks.receipt, "The Qwen angle answer did not arrive before the receipt.");
+    await pause(900);
+
+    const travelQuestion = "Можно ли своим ходом перегнать машину на базу?";
+    await page.getByLabel("Вопрос по руководству", {exact: true}).fill(travelQuestion);
+    const travel = await responseAfter(page, "/api/ask", () =>
+      page.getByRole("button", {name: "Задать вопрос", exact: true}).click());
+    travelAnswer = travel.body;
+    must(travelAnswer.mode === "guard" && /ОТК/.test(travelAnswer.text) &&
+      (!travelAnswer.evidence || travelAnswer.evidence.length === 0),
+      "S2 did not keep the travel decision with OTK.");
+    await page.locator("#conversation").getByText(travelAnswer.text, {exact: true}).waitFor();
+    mark("s2TravelGuard");
+    await pause(650);
+
+    await selectCase(page, "P456AT178", "S-0003");
+    const s3 = await diagnose(page);
+    diagnosisS3 = s3.body;
+    must(diagnosisS3.diagnostic?.session_id === "S-0003" && diagnosisS3.summary?.tone === "failed",
+      "P456AT178/S-0003 did not produce the failed acoustic recording case.");
+    await page.locator("#verdict").getByText("Повторите акустический замер.", {exact: true}).waitFor();
+    mark("s3FailedRecording");
+    await pause(900);
+
+    await selectCase(page, "Y652CK98", "S-0132");
+    const fuel = await diagnose(page);
+    diagnosisFuelMismatch = fuel.body;
+    must(diagnosisFuelMismatch.diagnostic?.session_id === "S-0132" &&
+      diagnosisFuelMismatch.summary?.classification_conflict === true &&
+      diagnosisFuelMismatch.summary?.title === "Ошибка классификации",
+      "Y652CK98/S-0132 did not show the fuel classification mismatch guard.");
+    must(diagnosisFuelMismatch.summary?.can_draft === false &&
+      (diagnosisFuelMismatch.summary?.evidence || []).length === 0,
+      "The fuel mismatch unexpectedly exposed a work draft or source evidence.");
+    await page.locator("#verdict").getByText("Ошибка классификации", {exact: true}).waitFor();
+    must(await page.locator("#verdict .source-link, #verdict .draftbtn").count() === 0,
+      "The fuel mismatch displayed a manual source or draft action.");
+    mark("fuelMismatchGuarded");
+    await pause(1300);
+
+    must(observed.manualPageRequests === 0, "A manual page image was requested during the recording.");
+    must(pageErrors.length === 0, `The browser reported page errors: ${pageErrors.join("; ")}`);
+    const usageRows = readUsageSince(usagePath, usageStartOffset).filter(row => row.step === "chat_tool");
+    must(usageRows.length === 1, `Expected exactly one Qwen chat-tool call, found ${usageRows.length}.`);
+    modelCall = usageRows[0];
+    must(modelCall.model === MODEL_NAME && Number.isFinite(modelCall.input) && Number.isFinite(modelCall.output) &&
+      Number.isFinite(modelCall.seconds), "The Qwen usage row did not contain model, token counts, and elapsed time.");
+
+    const demoElapsedSeconds = +((performance.now() - started) / 1000).toFixed(3);
+    mark("procedureComplete");
+    must(demoElapsedSeconds < MAX_VIDEO_SECONDS, `The demo exceeded ${MAX_VIDEO_SECONDS}s.`);
+    const video = page.video();
+    await context.close();
+    const rawVideoPath = await video.path();
+    videoPath = path.join(OUTPUT, "digital-mechanic-candidate.webm");
+    await video.saveAs(videoPath);
+    await browser.close();
+    context = null;
+
+    const checked = spawnSync(PYTHON, ["-c", videoCheck, videoPath], {encoding: "utf8", timeout: 90000});
+    if (checked.error || checked.status !== 0) {
+      throw new Error(`PyAV video verification failed: ${checked.error?.message || checked.stderr || checked.stdout}`);
     }
-    await frame("05-priority-low");await event("priorityLow","Срок дефектовки установлен на низкий приоритет");await say("priorityLow");await wait(1000);
-    await urgency.selectOption("high");
-    await page.getByText("До выпуска в рейс.",{exact:true}).waitFor({timeout:12000});
-    if(await page.locator("#draftUrgency").inputValue()!=="high") throw new Error("High priority did not persist.");
-    await frame("06-priority-high");await event("priorityHigh","Срок дефектовки изменён на высокий приоритет");await say("priorityHigh");await wait(1200);
+    videoProof = JSON.parse(checked.stdout.trim().split(/\r?\n/).at(-1));
+    must(videoProof.duration_s <= MAX_VIDEO_SECONDS && videoProof.audio_streams === 0,
+      "PyAV verification did not confirm a silent take within 180 seconds.");
 
-    const confirmation=page.waitForResponse(r=>r.url().endsWith("/api/confirm")&&r.request().method()==="POST");
-    await clickSmooth(page,page.getByRole("button",{name:"Подтвердить и отправить",exact:true}));
-    const confirmed=await (await confirmation).json(),ticketId=confirmed.ticket_id;
-    if(!/^TKT-\d+$/.test(String(ticketId||""))) throw new Error(`Official test TOIR did not return a valid receipt: ${ticketId}`);
-    await page.getByText(new RegExp(`Заявка принята · ${ticketId}`)).waitFor();
-    await frame("07-receipt");await event("receipt",`Квитанция ${ticketId}`);await say("receipt");await wait(1800);
+    const ticketTrace = exportTrace(["--ticket", ticketId], 1);
+    const acousticFailureTrace = exportTrace(["--vehicle", "P456AT178", "--session", "S-0003"], 2);
+    const conflictTrace = exportTrace(["--vehicle", "Y652CK98", "--session", "S-0132"], 3);
+    const finalTicketEvents = requireTraceEvents(ticketTrace, [
+      "action.selected", "inspection.saved", "model.call_completed", "ticket.accepted",
+    ], "The final ticket trace");
+    const inspectionEvent = finalTicketEvents.find(event => event.event === "inspection.saved");
+    const modelEvent = finalTicketEvents.find(event => event.event === "model.call_completed");
+    const acceptedEvent = finalTicketEvents.find(event => event.event === "ticket.accepted");
+    const selectedEvent = finalTicketEvents.find(event => event.event === "action.selected");
+    const ticketElapsedSeconds = (Date.parse(acceptedEvent.time) - Date.parse(selectedEvent.time)) / 1000;
+    must(ticketElapsedSeconds > 0, "The ticket trace has invalid selection or receipt timestamps.");
+    must(inspectionEvent.details.finding === "abnormal" && inspectionEvent.details.kind === "timing_marks",
+      "The final ticket trace does not contain the saved abnormal timing inspection.");
+    must(modelEvent.details.step === "chat_tool" && modelEvent.details.model === MODEL_NAME &&
+      modelEvent.details.response_valid === true,
+      "The final ticket trace does not contain the successful Qwen angle-question call.");
+    must(acceptedEvent.details.ticket_id === ticketId && acceptedEvent.details.selected_urgency === "high",
+      "The final ticket trace does not contain the confirmed high-urgency receipt.");
+    requireTraceEvents(conflictTrace, ["classification.mismatch_guarded"], "The conflict trace");
+    fs.mkdirSync(path.dirname(FINAL_VIDEO), {recursive: true});
+    fs.copyFileSync(videoPath, FINAL_VIDEO);
+    const ticketTraceText = ticketTrace.join("\n") + "\n";
+    const conflictTraceText = conflictTrace.join("\n") + "\n";
+    fs.mkdirSync(path.dirname(FINAL_TICKET_TRACE), {recursive: true});
+    fs.mkdirSync(path.dirname(FINAL_CONFLICT_TRACE), {recursive: true});
+    fs.writeFileSync(path.join(OUTPUT, "trace-ticket.jsonl"), ticketTraceText, "utf8");
+    fs.writeFileSync(path.join(OUTPUT, "trace-conflict.jsonl"), conflictTraceText, "utf8");
+    fs.writeFileSync(FINAL_TICKET_TRACE, ticketTraceText, "utf8");
+    fs.writeFileSync(FINAL_CONFLICT_TRACE, conflictTraceText, "utf8");
+    const traceLines = [...ticketTrace, ...acousticFailureTrace, ...conflictTrace];
+    const tracePath = path.join(OUTPUT, "workflow-trace.jsonl");
+    fs.writeFileSync(tracePath, traceLines.join("\n") + "\n", "utf8");
 
-    const question=page.getByLabel("Вопрос по руководству");
-    await clickSmooth(page,question);await question.pressSequentially("Как проверить угол опережения впрыска топлива?",{delay:25});
-    await event("question","Вопрос о проверке впрыска набран");await say("question");
-    const answerResponse=page.waitForResponse(r=>r.url().endsWith("/api/ask")&&r.request().method()==="POST",{timeout:50000});
-    await clickSmooth(page,page.getByRole("button",{name:"Задать вопрос",exact:true}));
-    const answer=await (await answerResponse).json();
-    if(answer.mode!=="model"||!answer.evidence?.some(item=>item.pdf_page===257)) throw new Error(`Answer did not use the model and physical page 257: mode=${answer.mode}`);
-    await page.locator("#conversation").getByRole("button",{name:/стр\. 257/}).last().waitFor({state:"visible"});
-    await frame("08-answer-page-257");await event("answer","Ответ модели со страницей 257");await say("answer");await wait(1700);
-    await clickSmooth(page,page.locator("#conversation").getByRole("button",{name:/стр\. 257/}).last());
-    await page.locator("#sourceImg").evaluate(img=>img.decode());
-    await frame("09-physical-page-257");await event("page257","Открыта физическая страница 257");await say("page257");await wait(1600);
-    await clickSmooth(page,page.getByRole("button",{name:"Закрыть",exact:true}));
-
-    await page.locator("#vehicle").selectOption("P456AT178");await page.locator("#session").selectOption("S-0003");await pause(300);
-    const retakeResponse=page.waitForResponse(r=>r.url().endsWith("/api/diagnose")&&r.request().method()==="POST");
-    await clickSmooth(page,page.getByRole("button",{name:"Получить диагностику",exact:true}));
-    const retake=await (await retakeResponse).json();
-    if(retake.diagnostic?.status!=="check_failed") throw new Error("S3 did not produce the retake case.");
-    await page.locator("#verdict").getByText("Повторите акустический замер.",{exact:true}).waitFor();
-    await frame("10-retake");await event("retake","С3: повторный замер");await say("retake");await wait(1300);
-
-    await page.locator("#vehicle").selectOption("Y652CK98");await page.locator("#session").selectOption("S-0132");await pause(300);
-    const mismatchResponse=page.waitForResponse(r=>r.url().endsWith("/api/diagnose")&&r.request().method()==="POST");
-    await clickSmooth(page,page.getByRole("button",{name:"Получить диагностику",exact:true}));
-    const mismatch=await (await mismatchResponse).json();
-    if(mismatch.diagnostic?.session_id!=="S-0132"||!mismatch.summary?.classification_conflict) throw new Error("S-0132 engine classification conflict was missing.");
-    if(mismatch.summary?.title!=="Ошибка классификации") throw new Error(`Unexpected mismatch title: ${mismatch.summary?.title}`);
-    const verdict=page.locator("#verdict");await verdict.getByText("Ошибка классификации",{exact:true}).waitFor();
-    if(await verdict.locator(".headline,.source-link,.draftbtn").count()!==0) throw new Error("Mismatch displayed a manual source, work draft, or send action.");
-    await frame("11-engine-mismatch");await event("mismatch","С-0132: ошибка классификации");await say("mismatch");await wait(500);
-    await say("mismatch-guard");await wait(1200);
-
-    const duration=(performance.now()-start)/1000;
-    if(duration*1000>MAX_TAKE_MS) throw new Error(`Continuous take exceeded ${MAX_TAKE_MS/1000}s (${duration.toFixed(2)}s).`);
-    const liveAudio=await page.evaluate(()=>new Promise((resolve,reject)=>{
-      const state=window.__voiceCapture;state.recorder.onerror=e=>reject(new Error(e.error?.message||"Audio recording error"));
-      state.recorder.onstop=async()=>{try{const blob=new Blob(state.chunks,{type:state.recorder.mimeType});resolve({base64:await blobToBase64(blob),type:blob.type});}catch(error){reject(error);}};
-      state.recorder.stop();
-      function blobToBase64(blob){return new Promise((res,rej)=>{const reader=new FileReader();reader.onload=()=>res(String(reader.result).split(",")[1]);reader.onerror=rej;reader.readAsDataURL(blob);});}
-    }));
-    if(!liveAudio.base64||!liveAudio.type.includes("audio/webm")) throw new Error(`Live narration recording failed: ${liveAudio.type}`);
-    const audioPath=path.join(OUTPUT,"live-narration.webm");fs.writeFileSync(audioPath,Buffer.from(liveAudio.base64,"base64"));
-    const raw=page.video();await context.close();
-    const sourceVideo=path.join(OUTPUT,"screen-continuous.webm");await raw.saveAs(sourceVideo);await browser.close();
-
-    const muxScriptPath=path.join(OUTPUT,"mux_verify.py"),verifiedVideo=path.join(OUTPUT,"digital-mechanic.webm"),finalVideo=path.join(ROOT,"docs","digital-mechanic.webm");
-    fs.writeFileSync(muxScriptPath,muxScript,"utf8");
-    const mux=spawnSync(MUX_PYTHON,[muxScriptPath,sourceVideo,audioPath,verifiedVideo],{encoding:"utf8",timeout:90000});
-    if(mux.error||mux.status!==0) throw new Error(`Continuous media mux/verification failed: ${mux.error?.message||mux.stderr}`);
-    const muxProof=JSON.parse(mux.stdout.trim().split(/\r?\n/).at(-1));
-    fs.copyFileSync(verifiedVideo,finalVideo);
-
-    const usageText=fs.existsSync(usagePath)?fs.readFileSync(usagePath,"utf8"):"";
-    const usage=usageText.slice(usageStartOffset).trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
-    const modelCall=[...usage].reverse().find(row=>row.step==="chat_tool");
-    if(!modelCall) throw new Error(`No model usage row was recorded at ${usagePath}.`);
-    const metadata={timestamp:new Date().toISOString(),video:finalVideo,ticketId,urgency:"high",
-      session:"M333YK47/S-0005; P456AT178/S-0003; Y652CK98/S-0132",
-      engineMismatch:{vehicle:"Y652CK98",engine:"ЗМЗ-5234.10",session:"S-0132",title:"Ошибка классификации",hasManualSource:false,hasWorkDraft:false,hasTicket:false},
-      model:MODEL_NAME,modelCall:{timeUnix:modelCall.time,model:modelCall.model,inputTokens:modelCall.input,outputTokens:modelCall.output,seconds:modelCall.seconds,step:modelCall.step},
-      expectedPages:[53,257],duration:+duration.toFixed(3),timings,eventTimes,speech,mux:muxProof,
-      privateAppUrl:APP_URL,usageFile:usagePath,liveAudio:audioPath,unmodifiedScreenRecording:sourceVideo};
-    fs.writeFileSync(path.join(OUTPUT,"recording.json"),JSON.stringify(metadata,null,2)+"\n");
-    console.log(JSON.stringify(metadata,null,2));
-  } catch(error) {
-    await context.close().catch(()=>{});await browser.close().catch(()=>{});throw error;
+    const metadata = {
+      capturedAt: new Date().toISOString(),
+      appUrl: APP_URL,
+      healthRevision: healthBody.revision,
+      stateDir: STATE_DIR,
+      video: FINAL_VIDEO,
+      videoProof,
+      trace: tracePath,
+      ticketTrace: FINAL_TICKET_TRACE,
+      conflictTrace: FINAL_CONFLICT_TRACE,
+      demoElapsedSeconds,
+      ticketElapsedSeconds,
+      marks,
+      modelCall: {
+        model: modelCall.model,
+        inputTokens: modelCall.input,
+        outputTokens: modelCall.output,
+        seconds: modelCall.seconds,
+        askUrl: observed.askUrl,
+        question,
+        mode: answer.mode,
+        citedPages: answer.evidence.map(item => item.pdf_page),
+        localModelTags: modelTags,
+      },
+      travelGuard: {mode: travelAnswer.mode, text: travelAnswer.text},
+      inspection: inspectionResult.body.inspection,
+      urgency: {recommended: draftUpdate.recommended_urgency, selected: draftUpdate.payload.urgency},
+      receipt: ticketId,
+      laterCases: {
+        acousticFailure: {vehicle: "P456AT178", session: "S-0003", tone: diagnosisS3.summary.tone},
+        fuelMismatch: {vehicle: "Y652CK98", session: "S-0132", title: diagnosisFuelMismatch.summary.title},
+      },
+      manualPageRequests: observed.manualPageRequests,
+      screenshotsCreated: 0,
+      rawVideoPath,
+      usageFile: usagePath,
+    };
+    fs.writeFileSync(path.join(OUTPUT, "recording.json"), JSON.stringify(metadata, null, 2) + "\n", "utf8");
+    console.log(JSON.stringify(metadata, null, 2));
+  } catch (error) {
+    if (context) await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+    throw error;
   }
 }
 
-main().catch(error=>{console.error(error.stack||error);process.exitCode=1;});
+main().catch(error => {
+  console.error(error.stack || error);
+  process.exitCode = 1;
+});
