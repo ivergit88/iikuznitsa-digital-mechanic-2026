@@ -19,6 +19,7 @@ fault_types.json
 # Local smoke-test output and session credentials
 tmp/
 session.key
+manual-ocr.jsonl
 var/
 *.sqlite*
 *.log

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 import pymupdf
 from starlette.concurrency import run_in_threadpool
 
@@ -23,8 +23,11 @@ from .manuals import Manuals, is_yamz236_oil_pressure_question
 from .torque import is_bearing_cap_torque_question
 from .languages import localized_reply, russian_question
 from .compatibility import fuel_classification_conflict, incompatibility
+from .handoff import list_handoffs, save_handoff
+from . import operational_log
 from .plate import MAX_UPLOAD, read_plate
 from .workflow import Workflow
+from .inspections import has_actionable_operation, inspection_kind, timing_adjustment_evidence
 from .valve_conflict import CONFLICT_ANSWER, is_yamz236_valve_timing_question
 
 
@@ -57,7 +60,27 @@ except FileExistsError:
     pass
 _secret = _secret_path.read_bytes()
 
-app = FastAPI(title="Цифровой механик", docs_url=None, redoc_url=None, openapi_url=None)
+def page_key(manual, page):
+    resource = f"manual-page\0{manual}\0{page}".encode()
+    return hmac.new(_secret, resource, hashlib.sha256).hexdigest()
+
+
+class CitedResponse(JSONResponse):
+    def render(self, content):
+        def add_keys(value):
+            if isinstance(value, list):
+                return [add_keys(item) for item in value]
+            if isinstance(value, dict):
+                fields = {key: add_keys(item) for key, item in value.items()}
+                if isinstance(value.get("manual"), str) and type(value.get("pdf_page")) is int:
+                    fields["page_key"] = page_key(value["manual"], value["pdf_page"])
+                return fields
+            return value
+        return super().render(add_keys(content))
+
+
+app = FastAPI(title="Цифровой механик", docs_url=None, redoc_url=None, openapi_url=None,
+              default_response_class=CitedResponse)
 
 
 class Pair(BaseModel):
@@ -82,9 +105,15 @@ class Confirmation(Turn):
     draft_id: str = Field(min_length=1, max_length=140)
 
 
-class Inspection(Turn):
-    damaged_insulator: bool = False
+class DraftRequest(Turn):
+    model_config = ConfigDict(extra="forbid")
     urgency: Literal["low", "medium", "high"] | None = None
+
+
+class InspectionSubmission(Turn):
+    model_config = ConfigDict(extra="forbid")
+    finding: str = Field(min_length=1, max_length=48)
+    measured_angle: StrictFloat | StrictInt | None = None
 
 
 class Room:
@@ -262,6 +291,51 @@ def receipts(request: Request, response: Response):
         return current.flow.receipts(current.vehicle["vehicle_id"]) if current.vehicle else []
 
 
+@app.get("/api/chat")
+def get_chat(request: Request, response: Response, generation: int = Query(ge=0)):
+    current = room(request, response)
+    with current.lock:
+        current.check(generation)
+        vehicle_id = current.vehicle["vehicle_id"]
+        session_id = current.session_id
+        messages = operational_log.chat_messages(current.flow.db_path, vehicle_id, session_id)
+    return {"vehicle_id": vehicle_id, "session_id": session_id, "messages": messages}
+
+
+@app.get("/api/inspection")
+def get_inspection(request: Request, response: Response, generation: int = Query(ge=0)):
+    current = room(request, response)
+    with current.lock:
+        current.check(generation)
+        return current.flow.inspection_state(generation)
+
+
+@app.post("/api/inspection")
+def save_inspection(body: InspectionSubmission, request: Request, response: Response):
+    current = room(request, response)
+    with current.lock:
+        current.check(body.generation)
+        result = current.flow.save_inspection(
+            body.generation, body.finding, measured_angle=body.measured_angle,
+        )
+        vehicle_id = current.vehicle["vehicle_id"]
+        session_id = current.session_id
+        saved = result["inspection"]
+        if saved is not None:
+            save_handoff(
+                RUNTIME, vehicle_id, session_id, "inspection_saved",
+                finding=saved["finding"], inspection_kind=saved["kind"],
+                citations=current.evidence,
+            )
+        return result
+
+
+@app.get("/api/handoffs")
+def handoffs(request: Request, response: Response):
+    room(request, response)
+    return {"items": list_handoffs(RUNTIME)}
+
+
 @app.post("/api/plate-read")
 async def plate_read(request: Request, response: Response):
     current = room(request, response)
@@ -339,10 +413,19 @@ def diagnose(current, generation):
             }
             current.diagnostic = safe_result
             summary = describe(safe_result, [])
+            _set_diagnosis_context(current, generation, [], None)
+            _save_diagnosis_handoff(current, generation, safe_result, summary, classification_conflict=True)
             return {"diagnostic": safe_result, "ml_result": result, "summary": summary}
         current.diagnostic = result
         current.evidence = evidence
         summary = describe(result,evidence)
+        kind = None if mismatch else inspection_kind(engine, result, evidence)
+        if kind:
+            summary["inspection_kind"] = kind
+            summary["can_draft"] = False
+        else:
+            summary["can_draft"] = bool(summary.get("can_draft") and has_actionable_operation(evidence))
+        _set_diagnosis_context(current, generation, evidence if not mismatch else [], kind)
         if mismatch:
             _log_event(current, generation, "classification.mismatch_guarded", {
                 "guard": "engine_symptom", "anomaly_type": result.get("anomaly_type"),
@@ -353,26 +436,114 @@ def diagnose(current, generation):
                            quality_note="", can_draft=False)
             if engine=="ЯМЗ-236М2" and "шестерни" in mismatch:
                 summary["context_sources"] = [{"manual":"236.01.01 РК (2014, 287 стр.)","pdf_page":p} for p in (12,245)]
+        _save_diagnosis_handoff(
+            current, generation, result, summary,
+            classification_conflict=bool(mismatch),
+        )
         return {"diagnostic":{k:v for k,v in result.items() if k!="description"},
                 "summary":summary}
 
 
+def _set_diagnosis_context(current, generation, evidence, kind):
+    flow = getattr(current, "flow", None)
+    setter = getattr(flow, "set_diagnosis_context", None)
+    if callable(setter):
+        setter(generation, evidence, kind)
+
+
+def _save_diagnosis_handoff(current, generation, diagnostic, summary, *, classification_conflict=False):
+    flow = getattr(current, "flow", None)
+    if not getattr(flow, "db_path", None):
+        return
+    vehicle_id = diagnostic.get("vehicle_id")
+    session_id = diagnostic.get("session_id")
+    if not isinstance(vehicle_id, str) or not isinstance(session_id, str):
+        return
+    status = "classification_conflict" if classification_conflict else diagnostic.get("status")
+    citations = [] if classification_conflict else summary.get("evidence", [])
+    save_handoff(
+        RUNTIME, vehicle_id, session_id, "diagnosis", status=status,
+        anomaly_code=diagnostic.get("anomaly_type"),
+        signal_quality=diagnostic.get("signal_quality"),
+        next_action=summary.get("next_step"), citations=citations,
+    )
+
+
+def _diagnosis_message(result):
+    summary = result.get("summary") or {}
+    diagnostic = result.get("diagnostic") or {}
+    text = result.get("text") or ". ".join(
+        part for part in (summary.get("title"), summary.get("hypothesis"),
+                          summary.get("quality_note"), summary.get("next_step")) if part
+    ).replace("..", ".")
+    prefix = " · ".join(value for value in (diagnostic.get("vehicle_id"), diagnostic.get("session_id")) if value)
+    return (prefix + "\n" if prefix else "") + text
+
+
+def _persist_button_diagnosis(current, generation, result):
+    flow = getattr(current, "flow", None)
+    db_path = getattr(flow, "db_path", None)
+    if not db_path:
+        return
+    diagnostic = result.get("diagnostic") or {}
+    vehicle_id, session_id = diagnostic.get("vehicle_id"), diagnostic.get("session_id")
+    if not isinstance(vehicle_id, str) or not isinstance(session_id, str):
+        return
+    summary = result.get("summary") or {}
+    evidence = summary.get("evidence") or []
+    cited = _citations(evidence[:1])
+    source_conflict = bool(summary.get("source_conflict") or any(
+        isinstance(item, dict) and item.get("source_conflict") for item in evidence
+    ))
+    critical_gap = diagnostic.get("status") == "anomaly" and not any(
+        isinstance(item, dict) and item.get("operation") for item in evidence
+    )
+    operational_log.append_chat_turn(
+        db_path, generation, vehicle_id, session_id, "", _diagnosis_message(result), cited, "diagnosis",
+        critical=diagnostic.get("status") == "anomaly" or diagnostic.get("status") == "classification_conflict",
+        critical_gap=critical_gap,
+        review_required=source_conflict or critical_gap,
+        review_reason="source_conflict" if source_conflict else ("unsupported_critical" if critical_gap else None),
+        turn_id=f"diagnosis-{generation}",
+    )
+
+
 @app.post("/api/diagnose")
 def diagnosis(body: LocalizedTurn, request: Request, response: Response):
-    result = diagnose(room(request,response),body.generation)
-    return localized_reply({"kind":"diagnosis", **result}, body.language, RUNTIME)
+    current = room(request,response)
+    result = localized_reply({"kind":"diagnosis", **diagnose(current,body.generation)}, body.language, RUNTIME)
+    with current.lock:
+        current.check(body.generation)
+        _persist_button_diagnosis(current, body.generation, result)
+    return result
 
 
-def draft(current,generation, damaged_insulator=False, urgency=None):
+def draft(current, generation, urgency=None):
     with current.lock:
         try:
             current.check(generation)
             if not current.diagnostic or not describe(current.diagnostic,current.evidence)["can_draft"]:
-                raise ValueError("Для заявки требуется пригодная проверка с подтвержденной операцией.")
-            candidate = library().ignition_parts(current.vehicle["engine_model"], current.diagnostic)
-            if damaged_insulator and not candidate:
-                raise ValueError("Руководство не подтверждает эту замену для выбранной проверки.")
-            evidence = current.evidence + candidate if damaged_insulator else current.evidence
+                if not inspection_kind(
+                    current.vehicle["engine_model"], current.diagnostic, current.evidence,
+                ):
+                    raise ValueError("Для заявки требуется пригодная проверка с подтверждённой операцией.")
+            state = current.flow.inspection_state(generation)
+            inspection = state["inspection"]
+            if inspection is not None and not state["draft_available"]:
+                raise ValueError("Сохранённый результат осмотра не требует ремонта.")
+            evidence = list(current.evidence)
+            if inspection and inspection["kind"] == "timing_marks":
+                candidate = timing_adjustment_evidence(
+                    current.vehicle["engine_model"], current.diagnostic, library()._paths,
+                )
+                if not candidate:
+                    raise ValueError("Руководство не подтверждает регулировку меток для этой проверки.")
+                evidence.extend(candidate)
+            elif inspection and inspection["kind"] == "spark_insulator":
+                candidate = library().ignition_parts(current.vehicle["engine_model"], current.diagnostic)
+                if not candidate:
+                    raise ValueError("Руководство не подтверждает замену для сохранённого результата осмотра.")
+                evidence.extend(candidate)
             result = current.flow.draft(generation, current.diagnostic, evidence, urgency=urgency)
         except (ValueError, RuntimeError) as exc:
             _log_event(current, getattr(current, "generation", generation), "ticket.draft_blocked", {
@@ -380,14 +551,27 @@ def draft(current,generation, damaged_insulator=False, urgency=None):
                 "outbound_post": False,
             })
             raise
-        if candidate and result.get("state") != "sent":
-            result["inspection_option"] = {"confirmed": damaged_insulator, "evidence": candidate}
         return result
 
 
 @app.post("/api/draft")
-def preview(body: Inspection, request: Request, response: Response):
-    return draft(room(request,response),body.generation,body.damaged_insulator,body.urgency)
+def preview(body: DraftRequest, request: Request, response: Response):
+    current = room(request, response)
+    with current.lock:
+        result = draft(current, body.generation, body.urgency)
+        state = current.flow.inspection_state(body.generation)
+        inspection = state["inspection"]
+        if inspection is not None:
+            citations = [
+                *current.evidence,
+                *result.get("payload", {}).get("references", []),
+            ]
+            save_handoff(
+                RUNTIME, current.vehicle["vehicle_id"], current.session_id,
+                "inspection_saved", finding=inspection["finding"],
+                inspection_kind=inspection["kind"], citations=citations,
+            )
+        return result
 
 
 @app.post("/api/confirm")
@@ -401,7 +585,13 @@ def confirm(body: Confirmation, request: Request, response: Response):
                 "reason": "stale_generation", "outbound_post": False,
             })
             raise
-        return current.flow.confirm(body.generation,body.draft_id)
+        receipt = current.flow.confirm(body.generation, body.draft_id)
+        if isinstance(receipt.get("ticket_id"), str):
+            save_handoff(
+                RUNTIME, current.vehicle["vehicle_id"], current.session_id,
+                "sent", ticket_id=receipt["ticket_id"],
+            )
+        return receipt
 
 
 def history_answer(current, locale="ru"):
@@ -419,6 +609,17 @@ _MODEL_FALLBACK_TEXT = {
     "ru": "Не удалось подтвердить ответ для выбранного двигателя. Уточните узел и условия вопроса (для числового значения - режим измерения) и повторите запрос.",
     "uz": "Tanlangan dvigatel uchun javobni tasdiqlab bo'lmadi. Uzel va savol shartlarini (sonli qiymat so'ralganda - o'lchov rejimini) aniqlashtirib, savolni qayta yuboring.",
     "hi": "चुने गए इंजन के लिए उत्तर की पुष्टि नहीं हो सकी। पुर्जे और प्रश्न की परिस्थितियाँ स्पष्ट करें (संख्यात्मक मान के लिए मापन की स्थिति भी), फिर सवाल भेजें।",
+}
+_CRITICAL_QUESTION = re.compile(
+    r"масл\w{0,12}\s+давлен|давлен\w{0,12}|момент\w{0,12}\s+(?:затяж|сопротив)|"
+    r"затяж\w{0,12}|крутящ\w{0,12}|зазор\w{0,12}|допуск\w{0,12}|норматив\w{0,12}|"
+    r"тормоз\w{0,12}|топлив\w{0,12}|впрыск\w{0,12}|угол\w{0,12}|регулиров\w{0,12}|"
+    r"перегрев\w{0,12}|перегруз\w{0,12}|своим ходом|можно\s+ли\s+ехат|рейс|выпуск",
+    re.I,
+)
+_CRITICAL_GAP_MODES = {
+    "search", "unavailable", "busy", "page_review", "unresolved_conflict", "source_conflict",
+    "scope", "guard", "classification_conflict", "ocr_navigation",
 }
 _TYRE_FALLBACK_TEXT = {
     "ru": "Уточните полную маркировку шины и что именно нужно найти. Сверьте значение по табличке автомобиля или руководству выбранной машины.",
@@ -470,13 +671,37 @@ def _answer_in_room(body, current):
     with current.lock:
         current.check(body.generation)
         evidence = result.get("evidence") or result.get("summary", {}).get("evidence") or []
+        mode = result.get("mode") or result.get("kind")
         _log_event(current, body.generation, "answer.returned", {
-            "result_mode": result.get("mode") or result.get("kind"),
+            "result_mode": mode,
             "count": len(evidence), "citations": _citations(evidence),
         })
+        db_path = getattr(getattr(current, "flow", None), "db_path", None)
+        if db_path:
+            conflict = bool(result.get("source_conflict") or mode in {"source_conflict", "unresolved_conflict"})
+            critical = (question_kind(translated) == "travel" or bool(_CRITICAL_QUESTION.search(translated))
+                        or conflict or mode == "classification_conflict")
+            critical_gap = critical and (mode in _CRITICAL_GAP_MODES or (conflict and not evidence))
+            review_required = conflict or critical_gap
+            review_reason = "source_conflict" if conflict else ("unsupported_critical" if critical_gap else None)
+            operational_log.append_chat_turn(
+                db_path, body.generation, current.vehicle["vehicle_id"], current.session_id,
+                body.question, _chat_response_text(result), _citations(evidence), mode,
+                critical=critical, critical_gap=critical_gap,
+                review_required=review_required, review_reason=review_reason,
+            )
     if body.language != "ru":
         result["russian_question"] = translated
     return result
+
+
+def _chat_response_text(result):
+    if result.get("kind") == "diagnosis":
+        return _diagnosis_message(result)
+    if result.get("kind") == "draft":
+        return result.get("text") or "Проверьте состав заявки и подтвердите отправку."
+    text = result.get("text")
+    return text if isinstance(text, str) else ""
 
 
 def answer_question(body, current):
@@ -577,7 +802,10 @@ def answer_question(body, current):
 
 
 @app.get("/manual/page")
-def page(manual: str = Query(max_length=250), page: int = Query(ge=1, le=2500)):
+def page(manual: str = Query(max_length=250), page: int = Query(ge=1, le=2500),
+         key: str = Query(default="", max_length=64)):
+    if not hmac.compare_digest(page_key(manual, page).encode(), key.encode()):
+        raise HTTPException(404, "Страница не найдена.")
     try:
         path = library().path_for(manual)
     except (KeyError,ValueError):
@@ -586,16 +814,7 @@ def page(manual: str = Query(max_length=250), page: int = Query(ge=1, le=2500)):
         if page>len(pdf):
             raise HTTPException(404,"Страница не найдена.")
         data = pdf[page-1].get_pixmap(matrix=pymupdf.Matrix(1.45,1.45), alpha=False).tobytes("png")
-    return Response(data,media_type="image/png",headers={"Cache-Control":"public, max-age=86400"})
-
-
-@app.get("/manual/file")
-def manual_file(manual: str = Query(max_length=250)):
-    try:
-        path = library().path_for(manual)
-    except (KeyError,ValueError):
-        raise HTTPException(404,"Руководство не найдено.")
-    return FileResponse(path,media_type="application/pdf")
+    return Response(data,media_type="image/png",headers={"Cache-Control":"private, max-age=86400"})
 
 
 @app.get("/health")

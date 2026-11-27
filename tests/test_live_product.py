@@ -25,14 +25,21 @@ def test_s1_and_s2():
         turn = {"generation":gen}
         r = call(client,"diagnose",turn)
         assert r["diagnostic"]["anomaly_type"] == "F08"
-        assert r["summary"]["can_draft"]
+        assert r["summary"]["inspection_kind"] == "timing_marks"
+        assert not r["summary"]["can_draft"]
         sources = r["summary"]["evidence"]
         assert any(i["pdf_page"] == 53 for i in sources)
         ref = next(i for i in sources if 255 <= i["pdf_page"] <= 257)
-        page = client.get("/manual/page",params={"manual":ref["manual"],"page":ref["pdf_page"]})
+        page = client.get("/manual/page",params={"manual":ref["manual"],"page":ref["pdf_page"],"key":ref["page_key"]})
         assert page.content.startswith(b"\x89PNG")
+        assert client.post("/api/draft", json=turn).status_code == 409
+        state = call(client,"inspection",{**turn,"finding":"abnormal"})
+        assert state["inspection"]["finding"] == "abnormal" and state["draft_available"]
         preview = call(client,"draft",turn)
         assert preview["payload"]["spare_parts"] == [] and preview["payload"]["operations"]
+        assert len(preview["payload"]["operations"]) == 1
+        assert preview["payload"]["operations"][0].startswith("Отрегулировать угол опережения впрыска топлива по п. 5.12.1")
+        assert "метки не совпали" in preview["payload"]["conclusion"].casefold()
         assert preview["recommended_urgency"] == preview["payload"]["urgency"] == "medium"
         assert client.post("/api/draft",json={**turn,"urgency":"urgent"}).status_code == 422
         reviewed = call(client,"draft",{**turn,"urgency":"low"})
@@ -70,16 +77,26 @@ def test_part_request_requires_eligible_inspection_and_new_confirmation():
         client.get("/api/fleet").raise_for_status()
         gen = choose(client, "C991PH47", "S-0148")
         turn = {"generation":gen}
-        assert call(client, "diagnose", turn)["summary"]["can_draft"]
-        initial = call(client,"draft",turn)
-        assert initial["payload"]["spare_parts"] == []
-        assert initial["inspection_option"]["evidence"]
-        changed = call(client,"draft",{**turn,"damaged_insulator":True})
+        diagnosis = call(client, "diagnose", turn)
+        assert diagnosis["summary"]["inspection_kind"] == "spark_insulator"
+        assert not diagnosis["summary"]["can_draft"]
+        assert client.post("/api/draft",json=turn).status_code == 409
+        saved = call(client,"inspection",{**turn,"finding":"insulator_damaged"})
+        assert saved["inspection"]["finding"] == "insulator_damaged" and saved["draft_available"]
+        changed = call(client,"draft",turn)
         assert "А11Р" in str(changed["payload"]["spare_parts"])
         assert {9,65} <= {s["pdf_page"] for s in changed["payload"]["references"]}
-        assert client.post("/api/confirm",json={**turn,"draft_id":initial["draft_id"]}).status_code == 409
+        assert changed["payload"]["operations"] == ["Заменить свечу с подтверждённым повреждением изолятора."]
+        assert "подтвердил повреждение изолятора" in changed["payload"]["conclusion"].casefold()
+        normal = call(client,"inspection",{**turn,"finding":"normal"})
+        assert not normal["draft_available"]
+        assert client.post("/api/confirm",json={**turn,"draft_id":changed["draft_id"]}).status_code == 409
+        saved = call(client,"inspection",{**turn,"finding":"insulator_damaged"})
+        assert saved["draft_available"]
+        replacement = call(client,"draft",turn)
+        assert replacement["draft_id"] != changed["draft_id"]
         assert client.get("/api/receipts").json() == []
-        assert call(client,"confirm",{**turn,"draft_id":changed["draft_id"]})["ticket_id"].startswith("TKT-")
+        assert call(client,"confirm",{**turn,"draft_id":replacement["draft_id"]})["ticket_id"].startswith("TKT-")
         gen = choose(client,"M333YK47","S-0005")
         call(client,"diagnose",{"generation":gen})
-        assert client.post("/api/draft",json={"generation":gen,"damaged_insulator":True}).status_code == 409
+        assert client.post("/api/draft",json={"generation":gen}).status_code == 409

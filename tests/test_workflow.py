@@ -116,14 +116,19 @@ def test_selection_survives_restart_and_rejects_a_removed_session(flow_env):
     assert Workflow(path, db_path, url, url).current_selection() is None
 
 
-def evidence(engine="ЯМЗ-236М2", operation="Проверить угол опережения впрыска"):
+def evidence(engine="ЯМЗ-236М2", operation="Отрегулировать угол опережения впрыска топлива по п. 5.12.1; совместить метку Е."):
     return [{
-        "manual": "236.01.01 РК",
+        "manual": "236.01.01 РК (2014, 287 стр.)",
         "pdf_page": 255,
         "operation": operation,
-        "quote": "Проверить установку угла опережения впрыска.",
+        "quote": "5.12.1 Установка топливного насоса на двигатель и регулирование угла опережения впрыскивания топлива.",
         "engines": [engine],
+        "source_type": "pdf_text",
     }]
+
+
+def set_repair_context(flow, generation):
+    flow.set_diagnosis_context(generation, evidence(), None)
 
 
 def anomalous_flow(flow_env):
@@ -131,6 +136,7 @@ def anomalous_flow(flow_env):
     flow = Workflow(path, db_path, url, url)
     generation = flow.select("M333YK47", "S-0005")
     diagnostic = flow.diagnose(generation)
+    set_repair_context(flow, generation)
     return flow, generation, diagnostic
 
 
@@ -155,6 +161,10 @@ def test_conflict_work_order_keeps_both_manual_references_and_cold_only_operatio
          "quote":"Не ранее чем через 15 мин после остановки двигателя.", "engines":["ЯМЗ-236М2"]},
         {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":276,
          "quote":"На холодном двигателе или не ранее чем через 15 минут после его остановки.", "engines":["ЯМЗ-236М2"]},
+        {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":255,
+         "operation":"Отрегулировать угол опережения впрыска топлива по п. 5.12.1; совместить метку Е.",
+         "quote":"5.12.1 Установка топливного насоса на двигатель и регулирование угла опережения впрыскивания топлива.",
+         "engines":["ЯМЗ-236М2"], "source_type":"pdf_text"},
     ]
 
     payload = flow._build_payload(diagnostic, evidence, "M333YK47", "S-0005")
@@ -163,8 +173,9 @@ def test_conflict_work_order_keeps_both_manual_references_and_cold_only_operatio
         {"manual":"236-3902150-Б РЭ (2010, 172 стр.)", "pdf_page":31},
         {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":269},
         {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":276},
+        {"manual":"236.01.01 РК (2014, 287 стр.)", "pdf_page":255},
     ]
-    assert payload["operations"] == [evidence[0]["operation"]]
+    assert payload["operations"] == [evidence[0]["operation"], evidence[3]["operation"]]
 
 
 def test_vehicles_and_successful_ticket_use_server_diagnosis_and_manual_evidence(flow_env):
@@ -173,8 +184,8 @@ def test_vehicles_and_successful_ticket_use_server_diagnosis_and_manual_evidence
     assert flow.vehicles()[0]["vehicle_id"] == "M333YK47"
     assert diagnostic["anomaly_type"] == "F08"
     preview = flow.draft(generation, diagnostic, evidence())
-    assert preview["payload"]["references"] == [{"manual": "236.01.01 РК", "pdf_page": 255}]
-    assert preview["payload"]["operations"] == ["Проверить угол опережения впрыска"]
+    assert preview["payload"]["references"] == [{"manual": "236.01.01 РК (2014, 287 стр.)", "pdf_page": 255}]
+    assert preview["payload"]["operations"] == [evidence()[0]["operation"]]
     result = flow.confirm(generation, preview["draft_id"])
 
     assert result["ticket_id"] == "TKT-0001"
@@ -190,6 +201,7 @@ def test_normal_or_failed_record_cannot_create_draft_or_ticket(flow_env, vehicle
     flow = Workflow(path, db_path, url, url)
     generation = flow.select(vehicle, session)
     diagnostic = flow.diagnose(generation)
+    flow.set_diagnosis_context(generation, [], None)
 
     with pytest.raises(ValueError, match="пригод"):
         flow.draft(generation, diagnostic, evidence())
@@ -240,9 +252,9 @@ def test_duplicate_draft_reuses_id_and_changed_payload_revokes_old_confirmation(
     repeated = flow.draft(generation, diagnostic, evidence())
     assert repeated["draft_id"] == first["draft_id"]
 
-    changed = flow.draft(generation, diagnostic, evidence(operation="Осмотреть топливный насос"))
+    changed = flow.draft(generation, diagnostic, evidence(operation="Отрегулировать установку топливного насоса по метке Е."))
     assert changed["draft_id"] != first["draft_id"]
-    assert changed["payload"]["operations"] == ["Осмотреть топливный насос"]
+    assert changed["payload"]["operations"] == ["Отрегулировать установку топливного насоса по метке Е."]
     with pytest.raises(ValueError, match="Черновик устарел"):
         flow.confirm(generation, first["draft_id"])
     result = flow.confirm(generation, changed["draft_id"])
@@ -258,6 +270,7 @@ def test_sent_payload_reuse_after_reselection_returns_old_receipt_without_post(f
 
     next_generation = flow.select("M333YK47", "S-0005")
     next_diagnosis = flow.diagnose(next_generation)
+    set_repair_context(flow, next_generation)
     repeated = flow.draft(next_generation, next_diagnosis, evidence())
     result = Workflow(path, db_path, url, url).confirm(next_generation, repeated["draft_id"])
     assert repeated["draft_id"] == first["draft_id"]
@@ -270,7 +283,7 @@ def test_confirmed_inspection_cannot_create_a_second_ticket_for_same_check(flow_
     flow, generation, diagnostic = anomalous_flow(flow_env)
     initial = flow.draft(generation, diagnostic, evidence())
     receipt = flow.confirm(generation, initial["draft_id"])
-    repeated = flow.draft(generation, diagnostic, evidence(operation="Уточнённая работа"))
+    repeated = flow.draft(generation, diagnostic, evidence(operation="Отрегулировать уточнённое положение насоса."))
     assert repeated["ticket_id"] == receipt["ticket_id"]
     assert repeated["state"] == "sent" and repeated["payload"] == initial["payload"]
 
@@ -325,12 +338,14 @@ def test_priority_uses_conservative_quality_and_confidence_rule(flow_env):
     for vehicle_id, expected in [("HIGH", "high"), ("WARN", "medium")]:
         generation = flow.select(vehicle_id, "S-0001")
         diagnostic = flow.diagnose(generation)
+        set_repair_context(flow, generation)
         preview = flow.draft(generation, diagnostic, evidence())
         assert preview["payload"]["urgency"] == expected
         assert preview["urgency_reason"]
 
     generation = flow.select("LOW", "S-0001")
     diagnostic = flow.diagnose(generation)
+    set_repair_context(flow, generation)
     with pytest.raises(ValueError, match="порог"):
         flow.draft(generation, diagnostic, evidence())
 
@@ -340,6 +355,7 @@ def test_mechanic_can_lower_recommended_urgency_and_confirm_exact_preview(flow_e
     flow = Workflow(path, db_path, url, url)
     generation = flow.select("HIGH", "S-0001")
     diagnostic = flow.diagnose(generation)
+    set_repair_context(flow, generation)
 
     recommended = flow.draft(generation, diagnostic, evidence())
     assert recommended["recommended_urgency"] == "high"
@@ -449,9 +465,10 @@ def test_workflow_events_capture_one_action_priority_receipt_and_replay(flow_env
     proof = [{
         "manual": "236.01.01 РК",
         "pdf_page": 255,
-        "operation": "Проверить угол опережения впрыска",
+        "operation": "Отрегулировать угол опережения впрыска топлива по п. 5.12.1; совместить метку Е.",
         "quote": "Секретный тестовый фрагмент не должен попасть в журнал.",
         "engines": ["ЯМЗ-236М2"],
+        "source_type": "pdf_text",
     }]
 
     draft = flow.draft(generation, diagnostic, proof, urgency="low")
@@ -494,3 +511,81 @@ def test_workflow_event_failure_does_not_change_confirmation_result(flow_env, mo
     assert receipt["ticket_id"] == "TKT-0001"
     assert flow.receipts("M333YK47")[0]["state"] == "sent"
     assert sum(route == "/tickets" for route, _ in MockHandler.records) == 1
+
+
+def _timing_context_evidence():
+    return [
+        {"manual": "236.01.01 РК (2014, 287 стр.)", "pdf_page": 255,
+         "operation": "Отрегулировать угол опережения впрыска топлива по п. 5.12.1; совместить метку Е.",
+         "quote": "5.12.1 Установка топливного насоса на двигатель и регулировка угла опережения впрыскивания топлива производится согласно метке Е.",
+         "engines": ["ЯМЗ-236М2"], "source_type": "pdf_text"},
+        {"manual": "236.01.01 РК (2014, 287 стр.)", "pdf_page": 276,
+         "operation": "Проверить угол опережения впрыска топлива.",
+         "quote": "6.5.4 Проверить угол опережения впрыска топлива.",
+         "engines": ["ЯМЗ-236М2"], "source_type": "pdf_text"},
+    ]
+
+
+def _verified_timing_flow(flow_env):
+    flow, generation, diagnostic = anomalous_flow(flow_env)
+    context = _timing_context_evidence()
+    flow.set_diagnosis_context(generation, context, "timing_marks")
+    return flow, generation, diagnostic, context
+
+
+def test_timing_marks_match_finishes_without_ticket_and_invalidates_draft(flow_env):
+    flow, generation, diagnostic, context = _verified_timing_flow(flow_env)
+
+    initial = flow.inspection_state(generation)
+    assert initial["inspection"] is None
+    assert initial["draft_available"] is False
+    with pytest.raises(ValueError, match="осмотр"):
+        flow.draft(generation, diagnostic, context)
+
+    saved = flow.save_inspection(generation, "abnormal", measured_angle=14.5)
+    assert saved["inspection"] == {
+        "finding": "abnormal", "measured_angle": 14.5, "kind": "timing_marks",
+        "updated_at": saved["inspection"]["updated_at"],
+    }
+    assert saved["draft_available"] is True
+    draft = flow.draft(generation, diagnostic, context)
+    assert any("5.12.1" in operation for operation in draft["payload"]["operations"])
+
+    matched = flow.save_inspection(generation, "normal", measured_angle=15)
+    assert matched["draft_available"] is False
+    assert matched["inspection"]["finding"] == "normal"
+    with pytest.raises(ValueError, match="осмотр"):
+        flow.confirm(generation, draft["draft_id"])
+    assert not [body for route, body in MockHandler.records if route == "/tickets"]
+
+
+def test_inspection_is_per_pair_and_restores_the_mechanics_urgency_after_switch_and_restart(flow_env):
+    path, db_path, url = flow_env
+    flow, generation, diagnostic, context = _verified_timing_flow(flow_env)
+    flow.save_inspection(generation, "abnormal")
+    draft = flow.draft(generation, diagnostic, context, urgency="high")
+    assert draft["payload"]["urgency"] == "high"
+
+    flow.select("M333YK47", "S-0001")
+    resumed_generation = flow.select("M333YK47", "S-0005")
+    resumed = Workflow(path, db_path, url, url)
+    resumed_diagnostic = resumed.diagnose(resumed_generation)
+    resumed.set_diagnosis_context(resumed_generation, context, "timing_marks")
+    state = resumed.inspection_state(resumed_generation)
+
+    assert state["inspection"]["finding"] == "abnormal"
+    assert state["draft_available"] is True
+    assert state["resume_urgency"] == "high"
+    assert state["inspection"]["measured_angle"] is None
+    assert resumed_diagnostic == diagnostic
+
+
+@pytest.mark.parametrize("finding,angle", [("unexpected", None), ("normal", float("inf")), ("normal", True)])
+def test_inspection_rejects_unrecognized_finding_and_nonfinite_or_boolean_angle(flow_env, finding, angle):
+    flow, generation, diagnostic, context = _verified_timing_flow(flow_env)
+
+    with pytest.raises(ValueError):
+        flow.save_inspection(generation, finding, measured_angle=angle)
+
+    assert flow.inspection_state(generation)["inspection"] is None
+    assert not [body for route, body in MockHandler.records if route == "/tickets"]

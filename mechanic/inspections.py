@@ -11,8 +11,23 @@ import pymupdf
 _HASHES = json.loads((Path(__file__).resolve().parents[1] / "tools/materials.json").read_text(encoding="utf-8"))
 _RE236 = "ЯМЗ_236_руководство по эксплуатации.pdf"
 _RE536 = "yamz-536_re_2016.pdf"
+_RK236 = "ЯМЗ_236_руководство по РЕМОНТУ.pdf"
 _RK5234 = "zmz-5234_rk_2025.pdf"
 _RK409 = "zmz-40904-40905_rk_2025.pdf"
+_YAMZ236_RK_MANUAL = "236.01.01 РК (2014, 287 стр.)"
+_ZMZ5234_RK_MANUAL = "Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)"
+_REPAIR_ACTION = re.compile(
+    r"\b(?:замен\w*|отрегулир\w*|регулиров\w*|устран\w*|восстанов\w*|"
+    r"ремонтир\w*|очист\w*|прочист\w*|подтян\w*|затян\w*|закреп\w*|"
+    r"обеспечить\s+герметичност\w*)\b",
+    re.I,
+)
+_CONDITIONAL_ACTION = re.compile(
+    r"\b(?:если|в случае|при необходимости|при неисправност\w*|неисправн\w*|"
+    r"только при|при отсутствии|при наличии|при выявлен\w*|при обнаружен\w*|"
+    r"при подозрен\w*|при росте|после подтвержден\w*)\b",
+    re.I,
+)
 
 # Each rule links the reported symptom to an inspection, without inferring that
 # a part has failed. Markers are checked against the physical page at runtime.
@@ -64,6 +79,118 @@ def _verified_page(path, page, size, modified):
             return ""
     with pymupdf.open(path) as pdf:
         return " ".join(pdf[page - 1].get_text().split())
+
+
+def _source_rows(engine, evidence, manual, pages):
+    if not isinstance(evidence, list):
+        return {}
+    verified = {}
+    for row in evidence:
+        if not isinstance(row, dict):
+            continue
+        page = row.get("pdf_page")
+        quote = row.get("quote")
+        engines = row.get("engines")
+        if (
+            row.get("manual") != manual
+            or isinstance(page, bool) or not isinstance(page, int) or page not in pages
+            or engine not in (engines or ())
+            or row.get("navigation_only") or row.get("source_type") == "ocr_navigation"
+            or not isinstance(quote, str) or not quote.strip()
+            or row.get("source_type") not in {"pdf_text", "manual_visual_transcription"}
+        ):
+            continue
+        verified[page] = row
+    return verified
+
+
+def inspection_kind(engine, diagnostic, evidence):
+    """Identify a first-inspection form only for a verified engine/symptom/source.
+
+    The caller supplies evidence returned by the manual index. Every candidate is
+    scoped to the engine and physical page that supports the inspection; fleet
+    identifiers are deliberately not used here.
+    """
+    if not isinstance(diagnostic, dict) or diagnostic.get("status") != "anomaly":
+        return None
+    if diagnostic.get("signal_quality") not in {"good", "warning"}:
+        return None
+    confidence = diagnostic.get("confidence")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or confidence < 0.50:
+        return None
+    description = diagnostic.get("description")
+    if not isinstance(description, str):
+        return None
+    folded = description.casefold().replace("ё", "е")
+    if (
+        engine == "ЯМЗ-236М2"
+        and diagnostic.get("anomaly_type") == "F08"
+        and re.search(r"стук|жестк", folded)
+    ):
+        rows = _source_rows(engine, evidence, _YAMZ236_RK_MANUAL, {255, 276})
+        quote255 = " ".join(rows.get(255, {}).get("quote", "").casefold().split())
+        quote276 = " ".join(rows.get(276, {}).get("quote", "").casefold().split())
+        if (
+            "5.12" in quote255 and "установка топливного насоса" in quote255
+            and "6.5.4" in quote276 and "угол опережения впрыска" in quote276
+        ):
+            return "timing_marks"
+    if (
+        engine == "ЗМЗ-5234.10"
+        and diagnostic.get("anomaly_type") == "F12"
+        and re.search(r"пропуск|перебо|цилиндр|неравномер", folded)
+    ):
+        rows = _source_rows(engine, evidence, _ZMZ5234_RK_MANUAL, {65})
+        quote = " ".join(rows.get(65, {}).get("quote", "").casefold().split())
+        if "0,85" in quote and "круглым щупом" in quote:
+            return "spark_insulator"
+    return None
+
+
+def timing_adjustment_evidence(engine, diagnostic, paths):
+    """Return the physical p. 5.12.1 adjustment only when its PDF is verified."""
+    if (
+        engine != "ЯМЗ-236М2" or not isinstance(diagnostic, dict)
+        or diagnostic.get("status") != "anomaly" or diagnostic.get("anomaly_type") != "F08"
+        or diagnostic.get("signal_quality") not in {"good", "warning"}
+        or not re.search(r"стук|жестк", (diagnostic.get("description") or ""), flags=re.I)
+    ):
+        return []
+    path = next((Path(value) for name, value in (paths or {}).items()
+                 if name == _YAMZ236_RK_MANUAL and Path(value).name == _RK236), None)
+    if path is None or not path.is_file():
+        return []
+    stat = path.stat()
+    text = _verified_page(path, 255, stat.st_size, stat.st_mtime_ns)
+    marker = "5.12.1 установка топливного насоса на двигатель и регулировка угла опережения впрыскивания топлива производится"
+    folded = text.casefold()
+    start = folded.find(marker)
+    if start < 0 or "метка е на муфте должна находиться в зоне указателя начала подачи топлива" not in folded:
+        return []
+    return [{
+        "manual": _YAMZ236_RK_MANUAL,
+        "pdf_page": 255,
+        "engines": [engine],
+        "operation": "Отрегулировать угол опережения впрыска топлива по п. 5.12.1; установить метку Е муфты в зону указателя начала подачи топлива.",
+        "quote": text[max(0, start - 25):start + len(marker) + 260],
+        "source_type": "pdf_text",
+    }]
+
+
+def has_actionable_operation(evidence):
+    """True only for an unconditional cited repair or adjustment directive.
+
+    Conditional remedies remain inspection instructions until their own finding
+    is saved through a supported, source-verified inspection flow.
+    """
+    if not isinstance(evidence, list):
+        return False
+    return any(
+        isinstance(row, dict) and isinstance(row.get("operation"), str)
+        and _REPAIR_ACTION.search(row["operation"])
+        and not _CONDITIONAL_ACTION.search(row["operation"])
+        for row in evidence
+    )
 
 
 def inspection_evidence(engine, diagnostic, paths):

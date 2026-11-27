@@ -1,6 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let fleet = [], selected, generation, revision = 0, diagnosis, draft, busy = false;
+let inspectionState = null, ticketAttempt = null, handoffs = [];
 let fleetBand = "Все", fleetQuery = "";
 const el = (tag, text, cls) => {
   const node = document.createElement(tag);
@@ -47,7 +48,8 @@ async function changePair() {
   const rev = ++revision;
   chatInput.reset();
   const pair = {vehicle_id:selected.vehicle_id, session_id:$("session").value};
-  generation = null; diagnosis = draft = null; busy = false;
+  generation = null; diagnosis = draft = inspectionState = ticketAttempt = null; busy = false;
+  $("handoff").replaceChildren();
   $("draft").replaceChildren(); $("conversation").replaceChildren();
   $("verdict").replaceChildren(el("p","Получите диагностику для выбранной проверки.","empty"));
   $("question").value = ""; message(); controls(); showHistory();
@@ -55,10 +57,58 @@ async function changePair() {
   selectionQueue = selectionQueue.catch(()=>{}).then(async ()=>{
     if (rev !== revision) return;
     const result = await api("select",pair);
-    if (rev === revision) { generation = result.generation; showHistory(); }
+    if (rev === revision) { generation = result.generation; await restoreWorkplace(rev); }
   });
   try {await selectionQueue;} catch(e) { if(rev===revision) message(e.message,true); }
   controls();
+}
+function showHandoff() {
+  const box=$("handoff");
+  box.replaceChildren();
+  const item=handoffs.find(row=>row.vehicle_id===selected.vehicle_id && row.session_id===$("session").value);
+  if(!item)return;
+  box.append(el("h3","Передача смены"),el("p",item.step),el("p",item.next_action,"detail"));
+  if(item.sources?.length) {
+    const sources=el("details");
+    sources.append(el("summary",`Страницы руководств (${item.sources.length})`),refs(item.sources));
+    box.append(sources);
+  }
+}
+async function refreshHandoffs(rev) {
+  const data=await api("handoffs");
+  if(rev!==revision)return;
+  handoffs=data.items;
+  showHandoff();
+}
+async function restoreWorkplace(rev) {
+  const [chat,inspection,receipts]=await Promise.all([
+    api("chat?generation="+generation), api("inspection?generation="+generation),
+    api("receipts"), refreshHandoffs(rev)
+  ]);
+  if (rev!==revision) return;
+  inspectionState=inspection;
+  $("conversation").replaceChildren();
+  const words=chatInput.copy();
+  for(const turn of chat.messages) {
+    chatTurn(turn.role==="user"?words.you:words.mechanic,turn.text,turn.evidence);
+  }
+  ticketAttempt=receipts.findLast(row=>row.session_id===$("session").value) || null;
+  if(ticketAttempt) {
+    renderTicketAttempt();
+  } else if(inspection.inspection) {
+    const box=$("verdict");
+    box.replaceChildren(el("p",findingLabel(inspection.inspection),"detail"));
+    if(inspection.draft_available) {
+      box.append(button("Продолжить оформление",()=>run(async()=>{
+        const currentGeneration=generation;
+        const fresh=await api("diagnose",{generation:currentGeneration,language:chatInput.language()});
+        if(rev!==revision)return;
+        const proposal=await api("draft",{generation:currentGeneration,urgency:inspection.resume_urgency||null});
+        return ()=>{showDiagnosis(fresh);showDraft(proposal);};
+      },"Восстанавливаю заключение…"),"action-btn"));
+    }
+  }
+  showHistory();
 }
 function displayVehicle(sessionId) {
   selected = fleet.find(v=>v.vehicle_id===$("vehicle").value);
@@ -193,11 +243,10 @@ function refs(items=[]) {
   return wrap;
 }
 function openPage(e) {
-  const query = new URLSearchParams({manual:e.manual,page:String(e.pdf_page)});
+  const query = new URLSearchParams({manual:e.manual,page:String(e.pdf_page),key:e.page_key});
   $("sourceTitle").textContent=e.manual+" · физическая страница "+e.pdf_page;
   const image=$("sourceImg");
   image.src="/manual/page?"+query;
-  $("pdfLink").href="/manual/file?manual="+encodeURIComponent(e.manual)+"#page="+e.pdf_page;
   $("source").showModal();
   updateZoom(1);
 }
@@ -260,11 +309,14 @@ function showDiagnosis(response) {
   const note=conflicting.find(item=>item.conflict_note)?.conflict_note;
   const basis=evidence.find(e=>!e.specification && e.pdf_page===53) || evidence.find(e=>!e.specification);
   const workEvidence=s.procedure || evidence.find(e=>e.operation) || null;
+  const timingCheck=evidence.find(e=>e.pdf_page===276 && e.manual.includes("236.01.01") && s.hypothesis==="Возможен ранний впрыск топлива");
   const quick=el("div",undefined,"decision-summary "+s.tone);
   quick.append(quickFact(s.hypothesis?"Проверить первым":"Следующий шаг",el("p",s.next_step,"action")));
   const citations=el("div",undefined,"fact-citations");
   if(basis && !(note && basis.source_conflict)) citations.append(citedPage("Основание",basis));
-  if(workEvidence && workEvidence!==basis && !(note && workEvidence.source_conflict)) citations.append(citedPage("Порядок проверки",workEvidence));
+  if(timingCheck) citations.append(citedPage("Проверка угла, п. 6.5.4", timingCheck));
+  if(workEvidence && workEvidence!==basis && workEvidence!==timingCheck && !(note && workEvidence.source_conflict))
+    citations.append(citedPage(timingCheck?"Сверка меток, п. 5.12.1":"Порядок проверки",workEvidence));
   if(s.specification) citations.append(citedPage("Номинал двигателя",s.specification));
   if(citations.childElementCount) quick.append(quickFact("Источник",citations));
   if(s.tone==="anomaly"){
@@ -272,6 +324,11 @@ function showDiagnosis(response) {
     quick.append(quickFact("Подтвержденные детали",parts));
   }
   box.append(quick);
+  if(s.inspection_kind) {
+    const inspection=el("div");
+    box.append(inspection);
+    renderInspection(inspection,s.inspection_kind);
+  }
   if(note){
     const notice=el("section",undefined,"conflict-turn");
     notice.setAttribute("aria-label","Расхождение в руководствах");
@@ -285,7 +342,7 @@ function showDiagnosis(response) {
       el("p",workEvidence.answer,"detail"));
     box.append(details);
   }
-  const shown=new Set([basis,workEvidence,s.specification].filter(Boolean));
+  const shown=new Set([basis,workEvidence,timingCheck,s.specification].filter(Boolean));
   const remaining=evidence.filter(e=>!shown.has(e) && !(note && e.source_conflict));
   if(remaining.length){
     const details=el("details",undefined,"more-sources");
@@ -294,17 +351,65 @@ function showDiagnosis(response) {
   }
   if(s.context_sources?.length) box.append(refs(s.context_sources));
   if(s.quality_note) box.append(el("p",s.quality_note,"detail"));
-  if(s.can_draft) box.append(button("Подготовить заявку",makeDraft,"primary action-btn draftbtn"));
+  if(s.can_draft && !s.inspection_kind) box.append(button("Подготовить заявку",makeDraft,"primary action-btn draftbtn"));
+  if(ticketAttempt) renderTicketAttempt();
   logDiagnosis(response);
   showHistory();
+  refreshHandoffs(revision).catch(()=>{});
   focusResult(document.querySelector(".result"));
 }
-function makeDraft() {return prepareDraft(false);}
-function prepareDraft(damagedInsulator, urgency=null, focusUrgency=false) {
+function findingLabel(record) {
+  const labels={normal:"Проверка завершена. Заявка не требуется.",abnormal:"Сохранено: метки не совпали.",
+    insulator_damaged:"Сохранено: повреждение изолятора подтверждено."};
+  return (labels[record.finding]||"Результат осмотра сохранён.")+
+    (record.measured_angle!=null?" Измеренный угол: "+record.measured_angle+"°.":"");
+}
+function renderInspection(box,kind) {
+  const timing=kind==="timing_marks", saved=inspectionState?.inspection;
+  const form=el("form"); form.id="inspectionForm";
+  const field=el("fieldset");
+  field.append(el("legend",timing?"Результат сверки меток":"Результат осмотра свечи"));
+  for(const [value,label] of (timing?[["normal","Метки совпали"],["abnormal","Метки не совпали"]]:
+    [["normal","Изолятор цел"],["insulator_damaged","Изолятор повреждён"]])) {
+    const line=el("label"),radio=el("input");
+    radio.type="radio";radio.name="finding";radio.value=value;radio.required=true;
+    radio.checked=saved?.finding===value;
+    line.append(radio,document.createTextNode(label));field.append(line);
+  }
+  if(timing) {
+    const angle=el("input"),label=el("label","Измеренный угол, ° (если измерен)");
+    angle.type="number";angle.step="any";angle.id="measuredAngle";angle.name="angle";
+    angle.value=saved?.measured_angle??"";label.htmlFor=angle.id;field.append(label,angle);
+  }
+  const submit=el("button","Сохранить результат осмотра","action-btn");
+  submit.type="submit";field.append(submit);form.append(field);
+  box.replaceChildren(form);
+  const result=el("div");box.append(result);
+  if(saved) {
+    result.append(el("p",findingLabel(saved),"detail"));
+    if(inspectionState.draft_available) result.append(button("Подготовить заявку",makeDraft,"primary action-btn draftbtn"));
+  }
+  form.oninput=()=>{result.replaceChildren();draft=null;$("draft").replaceChildren();};
+  form.onsubmit=event=>{
+    event.preventDefault();
+    const values=new FormData(form),angle=values.get("angle");
+    const data={generation,finding:values.get("finding")};
+    if(angle!=null && angle!=="")data.measured_angle=Number(angle);
+    run(async()=>{
+      const response=await api("inspection",data);
+      return ()=>{
+        inspectionState=response;draft=null;$("draft").replaceChildren();renderInspection(box,kind);
+        refreshHandoffs(revision).catch(()=>{});
+      };
+    },"Сохраняю результат осмотра…");
+  };
+}
+function makeDraft() {return prepareDraft();}
+function prepareDraft(urgency=null, focusUrgency=false) {
   return run(async()=>{
     const currentRevision=revision;
     try {
-      const res=await api("draft",{generation,damaged_insulator:damagedInsulator,urgency});
+      const res=await api("draft",{generation,urgency});
       return ()=>{
         showDraft(res,focusUrgency);
       };
@@ -312,7 +417,7 @@ function prepareDraft(damagedInsulator, urgency=null, focusUrgency=false) {
       if(currentRevision===revision && draft) {
         draft=null;
         $("draft").replaceChildren(el("p","Проверьте состав и срок ещё раз перед отправкой."),
-          button("Обновить черновик",()=>prepareDraft(damagedInsulator,urgency),"action-btn"));
+          button("Обновить черновик",()=>prepareDraft(urgency),"action-btn"));
       }
       throw error;
     }
@@ -339,23 +444,13 @@ function showDraft(res,focusUrgency=false) {
   for(const [value,name] of Object.entries(urgencyLabels)) select.add(option(name,value));
   select.value=p.urgency;
   select.setAttribute("aria-describedby","urgencyTerm urgencyAdvice");
-  select.onchange=()=>prepareDraft(Boolean(res.inspection_option?.confirmed),select.value,true);
+  select.onchange=()=>prepareDraft(select.value,true);
   const term=el("p",urgencyTerms[p.urgency],"detail"); term.id="urgencyTerm";
   const advice=el("p",res.urgency_reason,"context"); advice.id="urgencyAdvice";
   field.append(label,select,term,advice); box.append(field);
   const list=el("ul");p.operations.forEach(w=>list.append(el("li",w)));box.append(el("h3","Работы"),list);
   headingAndText(box,"Запасные части",p.spare_parts.length ? p.spare_parts.join(", ") : "Перечень пуст.");
   box.append(refs(p.references));
-  if(res.inspection_option){
-    const inspection=el("details",undefined,"inspection");
-    inspection.append(el("summary","Результат осмотра свечи"));
-    inspection.append(el("p","Повреждение изолятора проверяет механик при осмотре свечи. Основание для замены и тип свечи указаны в руководстве."));
-    inspection.append(refs(res.inspection_option.evidence));
-    const confirmed=res.inspection_option.confirmed;
-    inspection.append(button(confirmed?"Убрать замену свечи":"Обнаружен повреждённый изолятор. Добавить замену",
-      ()=>prepareDraft(!confirmed,p.urgency),"action-btn"));
-    box.append(inspection);
-  }
   box.append(button("Подтвердить и отправить",sendTicket,"primary action-btn draftbtn"));
   if(focusUrgency) select.focus({preventScroll:true});
   else focusResult(box);
@@ -364,12 +459,28 @@ function sendTicket() {return run(async()=>{
   const r=await api("confirm",{generation,draft_id:draft.draft_id});
   return ()=>showReceipt(r.ticket_id);
 },"Отправка в тестовую ТОиР…");}
-function showReceipt(ticketId) {
+function showReceipt(ticketId,focus=true) {
+    ticketAttempt={state:"sent",ticket_id:ticketId};
+    renderTicketAttempt();
+    if(focus) {
+      showHistory();refreshHandoffs(revision).catch(()=>{});focusResult($("draft").querySelector(".receipt"));
+    }
+}
+function renderTicketAttempt() {
+  if(ticketAttempt.state==="sent") {
+    const ticketId=ticketAttempt.ticket_id;
     const receipt=el("p","Заявка принята · "+ticketId,"receipt");receipt.setAttribute("role","status");receipt.tabIndex=-1;
     $("draft").replaceChildren(receipt,el("p",selected.vehicle_id+" · "+$("session").value,"context"));
-    $("verdict").querySelector(".draftbtn")?.remove();
-    draft=null; showHistory();
-    focusResult(receipt);
+  } else {
+    const message=ticketAttempt.state==="uncertain"
+      ?"Отправка была начата. Сверьте результат в ТОиР перед дальнейшими действиями."
+      :"ТОиР отклонила заявку. Проверьте причину в журнале рабочего места.";
+    $("draft").replaceChildren(el("p",message,"detail"));
+  }
+  $("verdict").querySelector(".draftbtn")?.remove();
+  const field=$("inspectionForm")?.querySelector("fieldset");
+  if(field) field.disabled=true;
+  draft=null;
 }
 function chatTurn(who,text,evidence,reply) {
   const turn=el("div",undefined,"turn");
@@ -488,7 +599,7 @@ $("worktab").onclick=()=>viewFleet(false);$("fleettab").onclick=()=>viewFleet(tr
       $("vehicle").value=saved.vehicle_id;
       displayVehicle(saved.session_id);
       generation=saved.generation;
-      showHistory();
+      await restoreWorkplace(revision);
       controls();
     } else {
       const demo=fleet.find(v=>v.vehicle_id==="M333YK47");

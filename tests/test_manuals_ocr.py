@@ -73,6 +73,15 @@ def test_ocr_search_is_page_scoped_navigation_only_and_never_answers(manual_sour
     }) == []
 
 
+def test_materials_directory_supplies_ocr_for_a_fresh_workplace(manual_sources, tmp_path):
+    state = tmp_path / "new-workplace"
+    state.mkdir()
+    source = manual_sources / YAMZ236_RE
+    _write_sidecar(manual_sources, [_record(source, text="Чертёж контрольного привода насоса")])
+    manuals = Manuals(manual_sources, state / "manuals.sqlite3")
+    assert manuals.search_ocr_pages(ENGINE, "контрольного привода насоса")[0]["pdf_page"] == 1
+
+
 def test_ocr_search_is_engine_scoped_and_handles_unknown_queries(manual_sources, tmp_path):
     source = manual_sources / YAMZ236_RE
     _write_sidecar(tmp_path, [_record(source, page=1, text="Отдельный текст для индекса OCR")])
@@ -105,8 +114,10 @@ def test_ocr_sidecar_rejects_mismatched_source_and_invalid_provenance(
 
 
 @pytest.mark.skipif(not os.environ.get("MATERIALS_DIR"), reason="Нужны оригинальные PDF заказчика")
-def test_bundled_ocr_navigation_points_to_actual_scan_without_trusting_it(tmp_path):
+def test_private_ocr_navigation_points_to_actual_scan_without_trusting_it(tmp_path):
     materials = Path(os.environ["MATERIALS_DIR"])
+    if not (materials / "manual-ocr.jsonl").is_file():
+        pytest.skip("Для проверки распознанных страниц подготовьте OCR-выдержки по README")
     manuals = Manuals(materials, tmp_path / "manuals.sqlite3")
 
     bearing_page, = manuals.search_ocr_pages(ENGINE, "шестерня промежуточная привода масляного насоса")

@@ -190,6 +190,9 @@ async function after(browser) {
     assert.equal(await page.locator("#source").evaluate(e=>e.open),false,"Escape closes the page viewer");
     result.checks.source="physical page 8 opens; zoom control increases width and enables overflow; Escape closes dialog";
 
+    assert.equal(await mainVerdict.getByRole("button",{name:"Подготовить заявку"}).count(),0);
+    await mainVerdict.getByLabel("Метки не совпали",{exact:true}).check();
+    await mainVerdict.getByRole("button",{name:"Сохранить результат осмотра"}).click();
     await mainVerdict.getByRole("button",{name:"Подготовить заявку"}).click();
     const draft=page.locator("#draft");
     const confirm=draft.getByRole("button",{name:"Подтвердить и отправить"});

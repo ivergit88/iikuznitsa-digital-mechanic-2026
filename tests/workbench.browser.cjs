@@ -51,6 +51,53 @@ test("each diagnostic action adds one verdict to the chat", () => mobileWorkbenc
   assert.equal(await turns.count(), 3, "one question and exactly one second verdict");
 }));
 
+test("a shift can resume its own inspection and share only the recorded outcome", async () => {
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE});
+  try {
+    const url=process.env.LIVE_MECHANIC_URL || "http://127.0.0.1:8750";
+    const page=await browser.newPage();
+    const selectSample=async (target,vehicle,sample)=>{
+      await target.locator("#vehicle").selectOption(vehicle);
+      await target.locator("#session").selectOption(sample);
+      await target.waitForFunction(()=>!document.querySelector("#diagnose").disabled);
+    };
+    await page.goto(url);
+    await page.locator("#diagnose").click();
+    await page.getByLabel("Метки не совпали",{exact:true}).check();
+    await page.getByRole("button",{name:"Сохранить результат осмотра"}).click();
+    await page.getByRole("button",{name:"Подготовить заявку"}).click();
+    await page.getByLabel("Срок дефектовки").selectOption("high");
+    await page.getByText("До выпуска в рейс.",{exact:true}).waitFor();
+    const question="Можно ли ехать на базу?";
+    await page.locator("#question").fill(question);
+    await page.locator("#ask").click();
+    await page.getByRole("log").getByText(/Согласуйте решение/).waitFor();
+    await selectSample(page,"C991PH47","S-0148");
+    await selectSample(page,"M333YK47","S-0005");
+    await page.reload();
+    await page.getByRole("log").getByText(question,{exact:true}).waitFor();
+    await page.getByRole("log").getByText(/Согласуйте решение/).waitFor();
+    await page.getByRole("button",{name:"Продолжить оформление"}).click();
+    await page.getByRole("button",{name:"Подтвердить и отправить"}).waitFor();
+    assert.equal(await page.getByLabel("Срок дефектовки").inputValue(),"high");
+    const nextShift=await browser.newPage();
+    await nextShift.goto(url);
+    await nextShift.locator("#handoff").getByRole("heading",{name:"Передача смены"}).waitFor();
+    // A previous run on a persistent stand may already have a TOiR receipt for this pair.
+    assert.match(await nextShift.locator("#handoff").innerText(),/метк|впрыск|регулировк|Заявка отправлена в ТОиР/i);
+    assert.equal(await nextShift.getByRole("log").getByText(question,{exact:true}).count(),0);
+    assert.equal(await nextShift.getByRole("button",{name:"Подтвердить и отправить"}).count(),0);
+    await page.getByLabel("Метки совпали",{exact:true}).check();
+    await page.getByRole("button",{name:"Сохранить результат осмотра"}).click();
+    await page.getByText("Проверка завершена. Заявка не требуется.",{exact:true}).waitFor();
+    await page.reload();
+    await page.getByText("Проверка завершена. Заявка не требуется.",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"Продолжить оформление"}).count(),0);
+  } finally {
+    await browser.close();
+  }
+});
+
 for (const width of [360, 1440]) {
   test(`search, diagnosis, confirmation and fleet navigation at ${width}px`, async () => {
     const browser = await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE});
@@ -80,12 +127,25 @@ for (const width of [360, 1440]) {
         await page.getByRole("button",{name:"Спросить по замеру"}).click();
         assert.ok(await page.locator("#question").evaluate(el=>document.activeElement===el));
       }
-      await page.locator("#verdict").getByRole("button",{name:/Порядок проверки.*257/}).click();
+      const prepare = page.getByRole("button",{name:"Подготовить заявку"});
+      assert.equal(await prepare.count(), 0, "the physical inspection must precede a repair draft");
+      await page.getByRole("button", {name:/Проверка угла.*276/}).waitFor();
+      await page.locator("#verdict").getByRole("button",{name:/Сверка меток.*257/}).click();
       await page.locator("#sourceImg").evaluate(img => img.decode());
       await page.locator("#closeSource").click();
-      await page.getByRole("button",{name:"Подготовить заявку"}).click();
+      await page.getByLabel("Метки совпали",{exact:true}).check();
+      await page.getByRole("button",{name:"Сохранить результат осмотра"}).click();
+      await page.getByText("Проверка завершена. Заявка не требуется.",{exact:true}).waitFor();
+      assert.equal(await prepare.count(), 0);
+      await page.getByLabel("Метки не совпали",{exact:true}).check();
+      await page.getByRole("button",{name:"Сохранить результат осмотра"}).click();
+      await prepare.click();
       const confirm = page.getByRole("button",{name:"Подтвердить и отправить"});
       await confirm.waitFor();
+      if (width === 360) {
+        assert.ok(await page.locator("#draft h2").evaluate(el => el.getBoundingClientRect().top >= 0),
+          "the whole draft heading should be visible when the draft opens");
+      }
       const urgency=page.getByLabel("Срок дефектовки",{exact:true});
       assert.equal(await urgency.inputValue(),"medium");
       const change=page.waitForResponse(r=>r.url().endsWith("/api/draft") && r.request().method()==="POST");
@@ -96,7 +156,16 @@ for (const width of [360, 1440]) {
       await page.getByText("До выпуска в рейс.",{exact:true}).waitFor();
       assert.ok(await page.locator("#draft h2").evaluate(el => el.getBoundingClientRect().top < innerHeight));
       await confirm.click();
-      await page.getByText(/Заявка принята · TKT-/).waitFor();
+      const receipt=page.locator("#draft .receipt");
+      await receipt.waitFor();
+      const receiptText=await receipt.textContent();
+      assert.match(receiptText,/Заявка принята · TKT-/);
+      await page.locator("#diagnose").click();
+      await page.waitForFunction(()=>!document.querySelector("#diagnose").disabled);
+      assert.equal(await receipt.textContent({timeout:2000}),receiptText);
+      assert.equal(await page.getByLabel("Метки не совпали",{exact:true}).isDisabled(),true);
+      assert.equal(await page.getByRole("button",{name:"Сохранить результат осмотра"}).isDisabled(),true);
+      assert.equal(await confirm.count(),0);
       await page.locator("#vehicle").selectOption("B418HK98");
       await page.locator("#session").selectOption("S-0009");
       await page.locator("#diagnose").click();

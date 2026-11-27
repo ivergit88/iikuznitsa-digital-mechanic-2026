@@ -7,7 +7,9 @@ a repeated confirmation cannot silently create another request.
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -69,7 +71,10 @@ class Workflow:
                     generation INTEGER PRIMARY KEY,
                     vehicle_id TEXT NOT NULL,
                     session_id TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '[]',
+                    inspection_kind TEXT,
+                    context_ready INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS drafts (
                     draft_id TEXT PRIMARY KEY,
@@ -83,8 +88,20 @@ class Workflow:
                     ticket_id TEXT,
                     error TEXT,
                     urgency_choice TEXT,
+                    inspection_kind TEXT,
+                    inspection_finding TEXT,
                     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                );
+                CREATE TABLE IF NOT EXISTS inspections (
+                    vehicle_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('timing_marks','spark_insulator')),
+                    finding TEXT NOT NULL,
+                    measured_angle REAL,
+                    diagnosis_fingerprint TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    PRIMARY KEY(vehicle_id, session_id)
                 );
                 CREATE INDEX IF NOT EXISTS drafts_vehicle_created
                     ON drafts(vehicle_id, created_at);
@@ -98,6 +115,17 @@ class Workflow:
                 draft_columns = {row["name"] for row in db.execute("PRAGMA table_info(drafts)")}
                 if "urgency_choice" not in draft_columns:
                     db.execute("ALTER TABLE drafts ADD COLUMN urgency_choice TEXT")
+                if "inspection_kind" not in draft_columns:
+                    db.execute("ALTER TABLE drafts ADD COLUMN inspection_kind TEXT")
+                if "inspection_finding" not in draft_columns:
+                    db.execute("ALTER TABLE drafts ADD COLUMN inspection_finding TEXT")
+                diagnosis_columns = {row["name"] for row in db.execute("PRAGMA table_info(diagnoses)")}
+                if "evidence_json" not in diagnosis_columns:
+                    db.execute("ALTER TABLE diagnoses ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '[]'")
+                if "inspection_kind" not in diagnosis_columns:
+                    db.execute("ALTER TABLE diagnoses ADD COLUMN inspection_kind TEXT")
+                if "context_ready" not in diagnosis_columns:
+                    db.execute("ALTER TABLE diagnoses ADD COLUMN context_ready INTEGER NOT NULL DEFAULT 0")
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.db_path, timeout=12, isolation_level=None)
@@ -281,6 +309,223 @@ class Workflow:
             })
             return payload
 
+    @staticmethod
+    def _inspection_fingerprint(diagnostic: dict, evidence: list[dict], kind: str | None) -> str:
+        encoded = json.dumps(
+            {"diagnostic": diagnostic, "evidence": evidence, "kind": kind},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def set_diagnosis_context(self, generation: int, evidence: list[dict], inspection_kind: str | None) -> None:
+        """Persist the app's source-verified evidence and first-inspection capability."""
+        if not isinstance(evidence, list):
+            raise ValueError("Источники диагностики имеют неверный формат.")
+        if inspection_kind not in {None, "timing_marks", "spark_insulator"}:
+            raise ValueError("Для этой проверки не поддерживается такой вид осмотра.")
+        from .inspections import inspection_kind as verified_inspection_kind
+
+        with self._lock, self._connection() as db:
+            with self._transaction(db):
+                vehicle_id, session_id = self._assert_generation(db, generation)
+                row = db.execute(
+                    "SELECT payload_json FROM diagnoses WHERE generation=? AND vehicle_id=? AND session_id=?",
+                    (generation, vehicle_id, session_id),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Сначала получите диагностику для выбранной проверки.")
+                diagnostic = json.loads(row["payload_json"])
+                engine = self._by_id[vehicle_id].get("engine_model")
+                derived = verified_inspection_kind(engine, diagnostic, evidence)
+                if derived != inspection_kind:
+                    raise ValueError("Вид осмотра не подтверждён результатом и страницами руководства.")
+                evidence_json = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
+                fingerprint = self._inspection_fingerprint(diagnostic, evidence, inspection_kind)
+                prior = db.execute(
+                    "SELECT diagnosis_fingerprint FROM inspections WHERE vehicle_id=? AND session_id=?",
+                    (vehicle_id, session_id),
+                ).fetchone()
+                if prior and prior["diagnosis_fingerprint"] != fingerprint:
+                    db.execute("DELETE FROM inspections WHERE vehicle_id=? AND session_id=?", (vehicle_id, session_id))
+                    db.execute(
+                        "UPDATE drafts SET state='revoked',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                        "WHERE vehicle_id=? AND session_id=? AND state='draft'",
+                        (vehicle_id, session_id),
+                    )
+                db.execute(
+                    "UPDATE diagnoses SET evidence_json=?,inspection_kind=?,context_ready=1 WHERE generation=? AND vehicle_id=? AND session_id=?",
+                    (evidence_json, inspection_kind, generation, vehicle_id, session_id),
+                )
+
+    @staticmethod
+    def _finding_allows_draft(kind: str | None, finding: str | None) -> bool:
+        return (kind == "timing_marks" and finding == "abnormal") or (
+            kind == "spark_insulator" and finding == "insulator_damaged"
+        )
+
+    def inspection_state(self, generation: int | None = None) -> dict:
+        """Return the current pair's persisted finding and resumable priority."""
+        with self._lock, self._connection() as db:
+            state = {row["key"]: row["value"] for row in db.execute("SELECT key,value FROM workflow_state")}
+            if not state.get("vehicle_id") or not state.get("session_id"):
+                return {
+                    "inspection": None, "draft_available": False,
+                    "resume_urgency": None, "next_step": None,
+                }
+            active_generation = int(state["generation"])
+            if generation is not None:
+                if isinstance(generation, bool) or not isinstance(generation, int):
+                    raise ValueError("Выбор изменился. Получите диагностику для текущей проверки.")
+                vehicle_id, session_id = self._assert_generation(db, generation)
+                active_generation = generation
+            else:
+                vehicle_id, session_id = state["vehicle_id"], state["session_id"]
+
+            inspection_row = db.execute(
+                "SELECT kind,finding,measured_angle,diagnosis_fingerprint,updated_at FROM inspections "
+                "WHERE vehicle_id=? AND session_id=?",
+                (vehicle_id, session_id),
+            ).fetchone()
+            inspection = None
+            inspection_kind = None
+            if inspection_row is not None:
+                current = db.execute(
+                    "SELECT payload_json,evidence_json,inspection_kind,context_ready FROM diagnoses "
+                    "WHERE generation=? AND vehicle_id=? AND session_id=?",
+                    (active_generation, vehicle_id, session_id),
+                ).fetchone()
+                context_matches = True
+                if current is not None and current["context_ready"]:
+                    diagnostic = json.loads(current["payload_json"])
+                    evidence = json.loads(current["evidence_json"])
+                    fingerprint = self._inspection_fingerprint(
+                        diagnostic, evidence, current["inspection_kind"],
+                    )
+                    context_matches = (
+                        current["inspection_kind"] == inspection_row["kind"]
+                        and fingerprint == inspection_row["diagnosis_fingerprint"]
+                    )
+                if context_matches:
+                    inspection = {
+                        "finding": inspection_row["finding"],
+                        "measured_angle": inspection_row["measured_angle"],
+                        "kind": inspection_row["kind"],
+                        "updated_at": inspection_row["updated_at"],
+                    }
+                    inspection_kind = inspection_row["kind"]
+            if inspection_kind is None:
+                context = db.execute(
+                    "SELECT inspection_kind,context_ready FROM diagnoses "
+                    "WHERE generation=? AND vehicle_id=? AND session_id=?",
+                    (active_generation, vehicle_id, session_id),
+                ).fetchone()
+                if context is not None and context["context_ready"]:
+                    inspection_kind = context["inspection_kind"]
+
+            latest = db.execute(
+                "SELECT state,urgency_choice,payload_json FROM drafts WHERE vehicle_id=? AND session_id=? "
+                "ORDER BY rowid DESC LIMIT 1",
+                (vehicle_id, session_id),
+            ).fetchone()
+            resume_urgency = None
+            terminal = latest is not None and latest["state"] in {"sent", "sending", "uncertain", "rejected"}
+            if latest is not None and latest["state"] in {"draft", "revoked"}:
+                try:
+                    payload_urgency = json.loads(latest["payload_json"]).get("urgency")
+                except (TypeError, json.JSONDecodeError):
+                    payload_urgency = None
+                choice = latest["urgency_choice"] or payload_urgency
+                if choice in _URGENCIES:
+                    resume_urgency = choice
+            if inspection is None:
+                next_step = {
+                    "timing_marks": "Сверьте метки привода топливного насоса и сохраните результат осмотра.",
+                    "spark_insulator": "Осмотрите изоляторы свечей и сохраните результат осмотра.",
+                }.get(inspection_kind)
+            elif inspection["finding"] == "normal":
+                next_step = "Проверка завершена. Заявка не требуется."
+            elif self._finding_allows_draft(inspection["kind"], inspection["finding"]):
+                next_step = "Проверьте состав заявки по подтверждённой операции."
+            else:
+                next_step = "Передайте результат осмотра специалисту для проверки."
+            return {
+                "inspection": inspection,
+                "draft_available": bool(
+                    inspection and self._finding_allows_draft(inspection["kind"], inspection["finding"])
+                    and not terminal
+                ),
+                "resume_urgency": resume_urgency,
+                "next_step": next_step,
+            }
+
+    def save_inspection(self, generation: int, finding: str, measured_angle=None) -> dict:
+        """Persist a validated on-site finding for the active diagnosed pair."""
+        if not isinstance(finding, str):
+            raise ValueError("Выберите результат осмотра.")
+        if measured_angle is not None:
+            if isinstance(measured_angle, bool) or not isinstance(measured_angle, (int, float)) or not math.isfinite(measured_angle):
+                raise ValueError("Измеренный угол должен быть конечным числом.")
+            measured_angle = float(measured_angle)
+
+        from .inspections import inspection_kind as verified_inspection_kind
+
+        with self._lock, self._connection() as db:
+            with self._transaction(db):
+                vehicle_id, session_id = self._assert_generation(db, generation)
+                context = db.execute(
+                    "SELECT payload_json,evidence_json,inspection_kind,context_ready FROM diagnoses "
+                    "WHERE generation=? AND vehicle_id=? AND session_id=?",
+                    (generation, vehicle_id, session_id),
+                ).fetchone()
+                if context is None or not context["context_ready"]:
+                    raise ValueError("Сначала получите проверенную диагностику для выбранной проверки.")
+                if context["inspection_kind"] not in {"timing_marks", "spark_insulator"}:
+                    raise ValueError("Для выбранной проверки нет подтверждённого результата осмотра.")
+                diagnostic = json.loads(context["payload_json"])
+                evidence = json.loads(context["evidence_json"])
+                engine = self._by_id[vehicle_id].get("engine_model")
+                kind = verified_inspection_kind(engine, diagnostic, evidence)
+                if kind != context["inspection_kind"]:
+                    raise ValueError("Источник осмотра больше не подтверждает выбранную проверку.")
+                allowed = {"normal", "abnormal"} if kind == "timing_marks" else {"normal", "insulator_damaged"}
+                if finding not in allowed:
+                    raise ValueError("Результат осмотра не соответствует типу проверки.")
+                if measured_angle is not None and kind != "timing_marks":
+                    raise ValueError("Измеренный угол можно сохранить только для сверки меток.")
+                if db.execute(
+                    "SELECT 1 FROM drafts WHERE vehicle_id=? AND session_id=? "
+                    "AND state IN ('sending','sent','uncertain','rejected') LIMIT 1",
+                    (vehicle_id, session_id),
+                ).fetchone():
+                    raise ValueError("По этому замеру уже была отправка в ТОиР. Сохранённый осмотр зафиксирован.")
+                fingerprint = self._inspection_fingerprint(diagnostic, evidence, kind)
+                old = db.execute(
+                    "SELECT finding,measured_angle,kind,diagnosis_fingerprint FROM inspections "
+                    "WHERE vehicle_id=? AND session_id=?",
+                    (vehicle_id, session_id),
+                ).fetchone()
+                changed = old is None or (
+                    old["finding"], old["measured_angle"], old["kind"], old["diagnosis_fingerprint"]
+                ) != (finding, measured_angle, kind, fingerprint)
+                if changed:
+                    db.execute(
+                        "INSERT INTO inspections(vehicle_id,session_id,kind,finding,measured_angle,diagnosis_fingerprint,updated_at) "
+                        "VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+                        "ON CONFLICT(vehicle_id,session_id) DO UPDATE SET kind=excluded.kind,finding=excluded.finding,"
+                        "measured_angle=excluded.measured_angle,diagnosis_fingerprint=excluded.diagnosis_fingerprint,updated_at=excluded.updated_at",
+                        (vehicle_id, session_id, kind, finding, measured_angle, fingerprint),
+                    )
+                    db.execute(
+                        "UPDATE drafts SET state='revoked',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                        "WHERE vehicle_id=? AND session_id=? AND state='draft'",
+                        (vehicle_id, session_id),
+                    )
+                    self.record_event(generation, vehicle_id, session_id, "inspection.saved", {
+                        "kind": kind, "finding": finding, "measured_angle": measured_angle,
+                        "citations": evidence,
+                    }, connection=db)
+        return self.inspection_state(generation)
+
     def _trusted_evidence(self, evidence: object, engine: str | None) -> list[dict]:
         if not isinstance(evidence, list) or not engine:
             return []
@@ -323,6 +568,9 @@ class Workflow:
         vehicle_id: str,
         session_id: str,
         urgency: str | None = None,
+        *,
+        inspection_kind: str | None = None,
+        inspection_finding: str | None = None,
     ) -> dict:
         if diagnostic["status"] != "anomaly" or diagnostic["signal_quality"] == "bad":
             raise ValueError("Для заявки нужна пригодная проверка с отклонением.")
@@ -346,12 +594,41 @@ class Workflow:
         ))
         if not operations or not references:
             raise ValueError("Для заявки нужны подтверждённые операция и страница руководства.")
+        from .inspections import has_actionable_operation
+        inspection_authorized = self._finding_allows_draft(inspection_kind, inspection_finding)
+        if not has_actionable_operation(scoped) and not inspection_authorized:
+            raise ValueError("Источник содержит только условную или осмотровую операцию; сохраните подтверждённый результат осмотра.")
+        if inspection_kind == "timing_marks":
+            manual = "236.01.01 РК (2014, 287 стр.)"
+            operations = [row["operation"] for row in scoped
+                if row["manual"] == manual and row["pdf_page"] == 255
+                and row.get("operation", "").startswith("Отрегулировать угол опережения впрыска топлива по п. 5.12.1")
+                and "5.12.1" in row.get("quote", "")]
+            if not operations:
+                raise ValueError("Для регулировки меток нужна подтверждённая страница п. 5.12.1.")
+        elif inspection_kind == "spark_insulator":
+            manual = "Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)"
+            part = "Свеча зажигания А11Р с резистором"
+            if not (
+                any(row["manual"] == manual and row["pdf_page"] == 9 and row.get("part") == part for row in scoped)
+                and any(row["manual"] == manual and row["pdf_page"] == 65
+                        and row.get("operation", "").startswith("Заменить свечу только при подтвержденном повреждении изолятора")
+                        for row in scoped)
+                and any(row["manual"] == manual and row["pdf_page"] == 64 for row in scoped)
+            ):
+                raise ValueError("Замена свечи требует подтверждения по страницам 9, 64 и 65 руководства.")
         summary = describe(diagnostic, scoped)
         title = diagnostic["anomaly_title"].strip()
         hypothesis = summary["hypothesis"]
         conclusion = f"По акустической диагностике выявлено отклонение: {title} ({kind}). Причина требует дефектовки."
         if hypothesis != title:
             conclusion = f"{summary['observation']} Гипотеза: {hypothesis}. Подтвердить при дефектовке."
+        if inspection_authorized:
+            if inspection_kind == "timing_marks":
+                conclusion = f"{summary['observation']} Акустическая гипотеза: {hypothesis}. При сверке на машине метки не совпали."
+            else:
+                conclusion = f"{summary['observation']} При осмотре механик подтвердил повреждение изолятора свечи."
+                operations = ["Заменить свечу с подтверждённым повреждением изолятора."]
         recommended_urgency = self._recommended_urgency(diagnostic)
         if urgency is not None and (not isinstance(urgency, str) or urgency not in _URGENCIES):
             raise ValueError("Недопустимый приоритет механика. Выберите низкий, средний или высокий.")
@@ -420,15 +697,36 @@ class Workflow:
             with self._transaction(db):
                 vehicle_id, session_id = self._assert_generation(db, generation)
                 row = db.execute(
-                    "SELECT payload_json FROM diagnoses WHERE generation=? AND vehicle_id=? AND session_id=?",
+                    "SELECT payload_json,evidence_json,inspection_kind,context_ready FROM diagnoses WHERE generation=? AND vehicle_id=? AND session_id=?",
                     (generation, vehicle_id, session_id),
                 ).fetchone()
-                if row is None:
+                if row is None or not row["context_ready"]:
                     raise ValueError("Сначала получите диагностику для выбранной проверки.")
                 authoritative = json.loads(row["payload_json"])
                 if diagnostic != authoritative:
                     raise ValueError("Результат диагностики изменился. Получите его заново.")
-                payload = self._build_payload(authoritative, evidence, vehicle_id, session_id, urgency=urgency)
+                stored_evidence = json.loads(row["evidence_json"])
+                inspection_kind = row["inspection_kind"]
+                inspection_finding = None
+                if inspection_kind is not None:
+                    inspection_row = db.execute(
+                        "SELECT kind,finding,diagnosis_fingerprint FROM inspections WHERE vehicle_id=? AND session_id=?",
+                        (vehicle_id, session_id),
+                    ).fetchone()
+                    expected_fingerprint = self._inspection_fingerprint(authoritative, stored_evidence, inspection_kind)
+                    if (
+                        inspection_row is None
+                        or inspection_row["kind"] != inspection_kind
+                        or inspection_row["diagnosis_fingerprint"] != expected_fingerprint
+                    ):
+                        raise ValueError("Сохраните результат осмотра перед подготовкой заявки.")
+                    inspection_finding = inspection_row["finding"]
+                    if not self._finding_allows_draft(inspection_kind, inspection_finding):
+                        raise ValueError("Сохранённый результат осмотра не требует ремонта.")
+                payload = self._build_payload(
+                    authoritative, evidence, vehicle_id, session_id, urgency=urgency,
+                    inspection_kind=inspection_kind, inspection_finding=inspection_finding,
+                )
                 recommended_urgency = self._recommended_urgency(authoritative)
                 trusted = self._trusted_evidence(evidence, self._by_id[vehicle_id].get("engine_model"))
                 payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -454,7 +752,9 @@ class Workflow:
                     if old["payload_json"] == payload_json:
                         if old["state"] == "rejected":
                             raise RuntimeError("ТОиР уже отклонила такую заявку. Повторная отправка заблокирована.")
-                        if old["state"] == "draft" and old["generation"] == generation:
+                        if (old["state"] == "draft" and old["generation"] == generation
+                            and old["inspection_kind"] == inspection_kind
+                            and old["inspection_finding"] == inspection_finding):
                             stored_choice = old["urgency_choice"]
                             if urgency is not None and stored_choice is None:
                                 db.execute("UPDATE drafts SET urgency_choice=? WHERE draft_id=?", (urgency, old["draft_id"]))
@@ -475,15 +775,18 @@ class Workflow:
                 # A changed payload creates a newly confirmable immutable version;
                 # any still-actionable prior version must become unusable first.
                 db.execute(
-                    "UPDATE drafts SET state='revoked', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE vehicle_id=? AND session_id=? AND generation=? AND state='draft' AND payload_json<>?",
-                    (vehicle_id, session_id, generation, payload_json),
+                    "UPDATE drafts SET state='revoked', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE vehicle_id=? AND session_id=? AND generation=? AND state='draft'",
+                    (vehicle_id, session_id, generation),
                 )
                 draft_id = uuid.uuid4().hex
                 diagnostic_json = json.dumps(authoritative, ensure_ascii=False, separators=(",", ":"))
                 evidence_json = json.dumps(trusted, ensure_ascii=False, separators=(",", ":"))
                 db.execute(
-                    "INSERT INTO drafts(draft_id,generation,vehicle_id,session_id,diagnosis_json,evidence_json,payload_json,state,urgency_choice) VALUES(?,?,?,?,?,?,?,'draft',?)",
-                    (draft_id, generation, vehicle_id, session_id, diagnostic_json, evidence_json, payload_json, urgency),
+                    "INSERT INTO drafts(draft_id,generation,vehicle_id,session_id,diagnosis_json,evidence_json,"
+                    "payload_json,state,urgency_choice,inspection_kind,inspection_finding) VALUES(?,?,?,?,?,?,?,'draft',?,?,?)",
+                    (draft_id, generation, vehicle_id, session_id, diagnostic_json, evidence_json, payload_json,
+                     urgency, inspection_kind, inspection_finding),
                 )
                 self._record_draft_event(
                     "ticket.draft_revised" if previous else "ticket.draft_created",
@@ -512,17 +815,40 @@ class Workflow:
             payload = json.loads(row["payload_json"])
             checked = self._assert_diagnostic(diagnostic, row["vehicle_id"], row["session_id"])
             urgency_choice = row["urgency_choice"]
-            rebuilt = self._build_payload(checked, evidence, row["vehicle_id"], row["session_id"], urgency=urgency_choice)
+            rebuilt = self._build_payload(
+                checked, evidence, row["vehicle_id"], row["session_id"], urgency=urgency_choice,
+                inspection_kind=row["inspection_kind"], inspection_finding=row["inspection_finding"],
+            )
         except (KeyError, TypeError, json.JSONDecodeError) as exc:
             raise ValueError("Состав черновика повреждён. Подготовьте заявку заново.") from exc
         if payload != rebuilt:
             raise ValueError("Состав черновика изменился. Подготовьте заявку и подтвердите её заново.")
         authoritative = db.execute(
-            "SELECT payload_json FROM diagnoses WHERE generation=? AND vehicle_id=? AND session_id=?",
+            "SELECT payload_json,evidence_json,inspection_kind,context_ready FROM diagnoses WHERE generation=? AND vehicle_id=? AND session_id=?",
             (generation, row["vehicle_id"], row["session_id"]),
         ).fetchone()
-        if authoritative is None or json.loads(authoritative["payload_json"]) != checked:
+        if authoritative is None or json.loads(authoritative["payload_json"]) != checked or not authoritative["context_ready"]:
             raise ValueError("Диагностика изменилась. Подготовьте и подтвердите заявку заново.")
+        current_kind = authoritative["inspection_kind"]
+        if current_kind is not None:
+            if row["inspection_kind"] != current_kind:
+                raise ValueError("Черновик создан до сохранения осмотра. Подготовьте новую заявку.")
+            evidence = json.loads(authoritative["evidence_json"])
+            inspection = db.execute(
+                "SELECT kind,finding,diagnosis_fingerprint FROM inspections WHERE vehicle_id=? AND session_id=?",
+                (row["vehicle_id"], row["session_id"]),
+            ).fetchone()
+            fingerprint = self._inspection_fingerprint(checked, evidence, current_kind)
+            if (
+                current_kind != row["inspection_kind"] or inspection is None
+                or inspection["kind"] != row["inspection_kind"]
+                or inspection["finding"] != row["inspection_finding"]
+                or inspection["diagnosis_fingerprint"] != fingerprint
+                or not self._finding_allows_draft(row["inspection_kind"], row["inspection_finding"])
+            ):
+                raise ValueError("Результат осмотра изменился. Подготовьте заявку заново.")
+        elif row["inspection_kind"] is not None:
+            raise ValueError("Вид осмотра больше не подтверждён. Подготовьте заявку заново.")
         return row
 
     @staticmethod

@@ -173,7 +173,6 @@ def test_draft_route_rejects_conflict_before_workflow_or_ticket_call(monkeypatch
 
     response = client.post("/api/draft", json={
         "generation": 1,
-        "damaged_insulator": False,
         "urgency": "medium",
     })
 

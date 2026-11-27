@@ -315,8 +315,8 @@ class Manuals:
             raise FileNotFoundError(f"Каталог руководств не найден: {self.materials_dir}")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         state_sidecar = self.db_path.parent / "manual-ocr.jsonl"
-        bundled_sidecar = Path(__file__).resolve().parent / "data" / "manual-ocr.jsonl"
-        self.ocr_sidecar_path = state_sidecar if state_sidecar.is_file() else bundled_sidecar
+        materials_sidecar = self.materials_dir / "manual-ocr.jsonl"
+        self.ocr_sidecar_path = state_sidecar if state_sidecar.is_file() else materials_sidecar
         self._paths = self._resolve_sources()
         self._ensure_index()
 

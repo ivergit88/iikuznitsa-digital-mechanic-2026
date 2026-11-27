@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from mechanic.inspections import inspection_evidence
+from mechanic.inspections import inspection_evidence, inspection_kind
 from mechanic.manuals import _CATALOG
 
 
@@ -103,3 +103,38 @@ def test_yamz236_conflict_is_verified_against_both_original_manuals():
     assert "не ранее" in rows[2]["quote"].casefold() and "15 минут" in rows[2]["quote"].casefold()
     assert "механизма перед началом и по окончании обкатки, но не ранее" in rows[1]["quote"].casefold()
     assert "холодном двигателе или не ранее" in rows[2]["quote"].casefold()
+
+
+def test_inspection_kind_requires_verified_pair_symptom_and_source():
+    timing_manual = "236.01.01 РК (2014, 287 стр.)"
+    plug_manual = "Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту, издание пятое (2025, 158 стр.)"
+    timing_diag = {
+        "status": "anomaly", "signal_quality": "good", "confidence": 0.73,
+        "anomaly_type": "F08", "description": "Стук и жесткая работа двигателя",
+    }
+    timing_evidence = [
+        {"manual": timing_manual, "pdf_page": 255, "engines": ["ЯМЗ-236М2"],
+         "operation": "Отрегулировать угол опережения впрыска топлива по п. 5.12.1; совместить метку Е.",
+         "quote": "5.12.1 Установка топливного насоса на двигатель и регулирование угла опережения впрыскивания топлива.",
+         "source_type": "pdf_text"},
+        {"manual": timing_manual, "pdf_page": 276, "engines": ["ЯМЗ-236М2"],
+         "quote": "6.5.4 Проверить угол опережения впрыска топлива.",
+         "source_type": "pdf_text"},
+    ]
+    assert inspection_kind("ЯМЗ-236М2", timing_diag, timing_evidence) == "timing_marks"
+    assert inspection_kind("ЯМЗ-536", timing_diag, timing_evidence) is None
+    assert inspection_kind("ЯМЗ-236М2", {**timing_diag, "description": "Свист ремня"}, timing_evidence) is None
+    assert inspection_kind("ЯМЗ-236М2", timing_diag, timing_evidence[:1]) is None
+
+    plug_diag = {
+        "status": "anomaly", "signal_quality": "warning", "confidence": 0.56,
+        "anomaly_type": "F12", "description": "Пропуски воспламенения в цилиндре",
+    }
+    plug_evidence = [{
+        "manual": plug_manual, "pdf_page": 65, "engines": ["ЗМЗ-5234.10"],
+        "quote": "Зазор между электродами свечи - 0,85…1,0 мм. Зазор измеряется круглым щупом.",
+        "source_type": "pdf_text",
+    }]
+    assert inspection_kind("ЗМЗ-5234.10", plug_diag, plug_evidence) == "spark_insulator"
+    assert inspection_kind("ЗМЗ-5234.10", {**plug_diag, "description": "Рост температуры"}, plug_evidence) is None
+    assert inspection_kind("ЗМЗ-40905.10", plug_diag, plug_evidence) is None

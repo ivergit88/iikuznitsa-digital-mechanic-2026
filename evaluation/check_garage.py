@@ -10,6 +10,7 @@ import httpx
 def check(base_url, data_file):
     vehicles = json.loads(data_file.read_text(encoding="utf-8"))["vehicles"]
     counts = Counter()
+    inspection_kinds = Counter()
     with httpx.Client(base_url=base_url, timeout=90) as client:
         for car in vehicles:
             client.cookies.clear()
@@ -24,6 +25,7 @@ def check(base_url, data_file):
                 response.raise_for_status()
                 result = response.json()
                 actual, summary = result.get("ml_result", result["diagnostic"]), result["summary"]
+                inspection_kinds[summary.get("inspection_kind") or "none"] += 1
                 assert actual["vehicle_id"] == car["vehicle_id"]
                 for field in ("session_id","status","signal_quality","anomaly_type","confidence","anomaly_score"):
                     assert actual[field] == expected[field], (car["vehicle_id"], expected["session_id"], field)
@@ -43,7 +45,11 @@ def check(base_url, data_file):
                 counts["with_evidence"] += int(bool(evidence))
                 counts["with_confirmable_operation"] += int(summary["can_draft"])
             assert client.get("/api/receipts").json() == []
-    return {"vehicles":len(vehicles), **counts}
+    return {
+        "vehicles": len(vehicles),
+        **counts,
+        "inspection_kind_breakdown": dict(sorted(inspection_kinds.items())),
+    }
 
 
 if __name__ == "__main__":

@@ -164,7 +164,6 @@ def run_diagnostic_cases(manuals: Manuals, mock_path: Path) -> list[dict]:
             "evidence_count": len(evidence),
             "evidence_pages": [item["pdf_page"] for item in evidence],
             "evidence_engines_scoped": all(engine in item.get("engines", []) for item in evidence),
-            "can_draft": summary["can_draft"],
             "next_step": summary["next_step"],
         })
     return rows
@@ -234,7 +233,7 @@ def verify_physical_pages(manuals: Manuals, rows: list[dict]) -> list[dict]:
 
 def run_model_checks(manuals: Manuals, runtime: Path, requested_cases: set[str] | None = None) -> list[dict]:
     """Use only an explicitly configured loopback endpoint for model checks."""
-    from mechanic.dialogue import rank_with_model
+    from mechanic.dialogue import observe_model, rank_with_model
 
     base = os.getenv("MODEL_BASE_URL", "http://127.0.0.1:11434/v1")
     if urlsplit(base).hostname not in {"127.0.0.1", "localhost", "::1"}:
@@ -250,9 +249,14 @@ def run_model_checks(manuals: Manuals, runtime: Path, requested_cases: set[str] 
         if requested_cases and case_id not in requested_cases:
             continue
         hits = manuals.search(engine, question, limit=5)
-        answer, mode = rank_with_model(question, engine, hits, runtime)
-        correct = (answer is None if expected_page is None else
-                   bool(answer and answer["pdf_page"] == expected_page and engine in answer.get("engines", [])))
+        events = []
+        with observe_model(lambda event, details: events.append((event, details))):
+            answer, mode = rank_with_model(question, engine, hits, runtime)
+        completed = any(event == "model.call_completed" and details.get("response_valid")
+                        for event, details in events)
+        correct = (answer is None and mode == "search" if expected_page is None else
+                   bool(mode == "model" and answer and answer["pdf_page"] == expected_page
+                        and engine in answer.get("engines", [])))
         outcomes.append({
             "case_id": case_id,
             "engine": engine,
@@ -263,6 +267,7 @@ def run_model_checks(manuals: Manuals, runtime: Path, requested_cases: set[str] 
             "answer_type": answer.get("source_type") if answer else None,
             "expected_page": expected_page,
             "requires_model_call": bool(hits),
+            "completed_model_call": completed,
             "selection_matches_expected": correct,
             "note": ("Model should abstain: lexical retrieval returned a weakly related page without a supported angle in degrees."
                      if expected_page is None else "Model may select only one retrieved evidence row or abstain; lexical results are recorded separately."),
@@ -271,30 +276,30 @@ def run_model_checks(manuals: Manuals, runtime: Path, requested_cases: set[str] 
 
 
 def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
-    """Exercise the running HTTP app without model calls or ticket creation."""
+    """Exercise live diagnoses, signed page links, and three chat guardrails."""
     import httpx
 
     data = json.loads(mock_path.read_text(encoding="utf-8"))
     targets = (
-        ("M333YK47", "S-0005", True),
-        ("P456AT178", "S-0001", False),
-        ("P456AT178", "S-0003", False),
-        ("C991PH47", "S-0148", True),
-        ("P227BB78", "S-0117", False),
-        ("T792HO98", "S-0043", True),
-        ("H142OX78", "S-0113", False),
-        ("E622KM47", "S-0195", True),
+        ("M333YK47", "S-0005", "timing_marks"),
+        ("P456AT178", "S-0001", None),
+        ("P456AT178", "S-0003", None),
+        ("C991PH47", "S-0148", "spark_insulator"),
+        ("P227BB78", "S-0117", None),
+        ("T792HO98", "S-0043", None),
+        ("H142OX78", "S-0113", None),
+        ("E622KM47", "S-0195", None),
     )
     expected = {}
     for vehicle in data["vehicles"]:
         for session in vehicle["sessions"]:
             expected[(vehicle["vehicle_id"], session["session_id"])] = session
     rows = []
-    with httpx.Client(base_url=base_url.rstrip("/"), timeout=35) as client:
+    with httpx.Client(base_url=base_url.rstrip("/"), timeout=150) as client:
         fleet_response = client.get("/api/fleet")
         fleet_response.raise_for_status()
         fleet = fleet_response.json()
-        for vehicle_id, session_id, should_draft in targets:
+        for vehicle_id, session_id, expected_inspection in targets:
             selected = client.post("/api/select", json={"vehicle_id": vehicle_id, "session_id": session_id})
             selected.raise_for_status()
             generation = selected.json()["generation"]
@@ -303,7 +308,7 @@ def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
             result = response.json()
             source_images = []
             for item in result["summary"].get("evidence", []):
-                page = client.get("/manual/page", params={"manual": item["manual"], "page": item["pdf_page"]})
+                page = client.get("/manual/page", params={"manual": item["manual"], "page": item["pdf_page"], "key": item["page_key"]})
                 source_images.append({
                     "manual": item["manual"],
                     "pdf_page": item["pdf_page"],
@@ -333,8 +338,12 @@ def run_live_application_checks(base_url: str, mock_path: Path) -> list[dict]:
                 "session_id": session_id,
                 "status_matches_official_ml": state_matches,
                 "can_draft": summary["can_draft"],
-                "expected_can_draft": should_draft,
-                "draft_gate_matches_expected": summary["can_draft"] == should_draft,
+                "inspection_kind": summary.get("inspection_kind"),
+                "expected_inspection": expected_inspection,
+                "draft_gate_matches_expected": (
+                    summary["can_draft"] is False
+                    and summary.get("inspection_kind") == expected_inspection
+                ),
                 "evidence_count": len(summary.get("evidence", [])),
                 "yamz236_p8_citation_count": len(p8_citations),
                 "yamz236_p8_citation_valid": bool(
@@ -472,7 +481,7 @@ def main() -> int:
         failed |= live_guards.get("LIVE-FOREIGN-ENGINE", {}).get("mode") != "scope"
         failed |= live_guards.get("LIVE-NO-RETRIEVAL", {}).get("mode") != "search"
     if model:
-        failed |= any(row["mode"] != "model" or not row["requires_model_call"]
+        failed |= any(not row["completed_model_call"] or not row["requires_model_call"]
                       or not row["selection_matches_expected"] for row in model)
     return 1 if failed else 0
 
