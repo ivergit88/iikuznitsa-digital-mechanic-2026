@@ -39,7 +39,9 @@ test("the jury can open each scene and read the captions in the continuous take"
       await page.waitForFunction(t => Math.abs(document.querySelector("video").currentTime - t) < 1, target);
     }
     const duration = await page.locator("video").evaluate(v => v.duration);
-    assert.ok(duration > 52 && duration <= 60);
+    assert.ok(Math.abs(duration - 58.28) < 0.01, "the final second of the original recording was removed");
+    const captionEnd = await page.locator("video").evaluate(v => Array.from(v.textTracks[0].cues).at(-1).endTime);
+    assert.ok(captionEnd <= duration);
   } finally {
     if (browser) await browser.close();
     server.close();
