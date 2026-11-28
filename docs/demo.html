@@ -3,8 +3,25 @@
 <title>Цифровой механик - демо</title><style>
 body{font:17px/1.5 system-ui,sans-serif;background:#142b46;color:white;max-width:1100px;margin:0 auto;padding:20px}
 h1{font-size:1.5rem}video{display:block;width:100%;max-height:80vh;background:#111f30}a{color:#cfdeec}
+nav{display:flex;flex-wrap:wrap;gap:.5rem;margin:1rem 0}button{font:inherit;background:#fff;color:#142b46;border:0;border-radius:4px;padding:.45rem .75rem;cursor:pointer}button:focus-visible{outline:3px solid #febd63}
 </style></head><body><h1>Цифровой механик</h1>
 <video controls playsinline preload="metadata" aria-label="Непрерывная демонстрация рабочего места механика на данных НейроДВС">
-<source src="digital-mechanic.webm" type="video/webm"></video>
-<p>Один непрерывный дубль с русским голосовым комментарием, 42,08 с. Механик фиксирует расхождение меток, сверяет порядок проверки по странице 257 руководства и подтверждает заявку на регулировку. На экране появляется квитанция TKT-0001. Далее показаны вопрос о перегоне, повтор записи с помехами и блокировка заявки при несовместимости результата диагностики с двигателем.</p>
+<source src="digital-mechanic.webm" type="video/webm">
+<track default kind="captions" src="demo-ru.vtt" srclang="ru" label="Русские субтитры"></video>
+<nav aria-label="Эпизоды">
+<button type="button" data-time="0">0:00 Диагностика</button>
+<button type="button" data-time="15">0:15 Ответ по руководству</button>
+<button type="button" data-time="43">0:43 Решение о перегоне</button>
+<button type="button" data-time="51">0:51 Сбой записи</button>
+</nav>
+<p>Непрерывная запись работы приложения, 59 секунд. С1 заканчивается квитанцией тестовой ТОиР. В С2 механик задаёт вопрос о перегоне. В С3 агент распознаёт непригодную запись.</p>
+<script>
+const video = document.querySelector("video");
+for (const button of document.querySelectorAll("nav button")) {
+  button.addEventListener("click", () => {
+    video.currentTime = Number(button.dataset.time);
+    video.play().catch(() => video.focus());
+  });
+}
+</script>
 <a href="digital-mechanic.webm" download>Скачать видео</a></body></html>
